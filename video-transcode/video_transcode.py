@@ -1,0 +1,709 @@
+#!/usr/bin/env python3
+# Purpose: recursively queue videos, then transcode selected entries using NVIDIA NVENC.
+# Usage: python video_transcode.py scan INPUT OUTPUT --queue queue.json
+#        python video_transcode.py run queue.json --dry-run
+#        python video_transcode.py run queue.json --quality 28
+#        python video_transcode.py run queue.json --limit 5
+#        python video_transcode.py run queue.json --delete-original
+#        python video_transcode.py run queue.json --max-runtime 8h
+#        python video_transcode.py run queue.json --max-runtime 35m --stop-current
+#        python video_transcode.py stats queue.json
+# Requires: Python 3.10+; encoding needs ffmpeg/ffprobe and NVIDIA NVENC GPU/driver.
+# Inputs/outputs: folder paths -> editable JSON queue -> MKV videos and _logs/ logs.
+# Side effects: writes outputs, temporary files and logs; saves reduction statistics
+# and no-size-saving/missing statuses in the queue; relocates old logs referenced by the queue
+# under OUTPUT/_logs/. --delete-original deletes sources after a smaller validated
+# output is saved; default keeps sources. Existing outputs are never replaced.
+# No required environment variables.
+# Limits: NVIDIA only; skips HEVC/AV1, HDR, and files with multiple video streams.
+# GPU speed does not guarantee size savings. See README.md for installation and safety.
+
+import argparse
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from pathlib import Path
+
+EXTENSIONS = {
+    ".mp4",
+    ".mkv",
+    ".mov",
+    ".avi",
+    ".m4v",
+    ".webm",
+    ".mpg",
+    ".mpeg",
+    ".ts",
+    ".mts",
+    ".m2ts",
+    ".wmv",
+    ".flv",
+    ".vob",
+    ".3gp",
+}
+ENCODERS = {"av1": "av1_nvenc", "hevc": "hevc_nvenc"}
+
+
+class RuntimeLimitExceeded(Exception):
+    """The configured processing time budget has expired."""
+
+
+def remaining_time(deadline):
+    if deadline is None:
+        return None
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise RuntimeLimitExceeded("Maximum runtime reached")
+    return seconds
+
+
+def run_subprocess(cmd, deadline=None, **kwargs):
+    runtime_limited = False
+    if deadline is not None:
+        seconds = remaining_time(deadline)
+        if kwargs.get("timeout") is None or seconds <= kwargs["timeout"]:
+            kwargs["timeout"] = seconds
+            runtime_limited = True
+    try:
+        # subprocess.run kills and waits for its child when its timeout expires.
+        return subprocess.run(cmd, **kwargs)
+    except subprocess.TimeoutExpired as error:
+        if runtime_limited:
+            raise RuntimeLimitExceeded("Maximum runtime reached") from error
+        raise
+
+
+def probe(path, deadline=None):
+    result = run_subprocess(
+        ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        deadline=deadline,
+    )
+    if result.returncode:
+        raise ValueError(f"ffprobe failed: {result.stderr.strip()}")
+    return json.loads(result.stdout)
+
+
+def skip_reason(info):
+    videos = [s for s in info.get("streams", []) if s.get("codec_type") == "video"]
+    if len(videos) != 1:
+        return "requires exactly one video stream (including cover images)"
+    video = videos[0]
+    if video.get("codec_name") in ("hevc", "av1"):
+        return "already HEVC/AV1; savings from another lossy encode are uncertain"
+    if video.get("color_transfer") in ("smpte2084", "arib-std-b67") or any(
+        marker in json.dumps(video.get("side_data_list", [])).lower()
+        for marker in ("dovi", "dolby", "hdr", "mastering display", "content light")
+    ):
+        return "HDR/Dolby Vision requires a dedicated metadata-preserving workflow"
+    return None
+
+
+def duration(info):
+    value = float(info.get("format", {}).get("duration", 0))
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("missing or invalid duration")
+    return value
+
+
+def walk_error(error):
+    raise error
+
+
+def scan(root, output, codec):
+    root, output = root.resolve(), output.resolve()
+    if not root.is_dir():
+        raise ValueError(f"Input is not a directory: {root}")
+    if root == output:
+        raise ValueError("Output must be a different folder from input")
+    queue = {"version": 1, "input": str(root), "output": str(output), "codec": codec, "files": []}
+    # Prune the output subtree and symlinks so reruns never queue generated videos.
+    for folder, dirs, names in os.walk(root, onerror=walk_error):
+        base = Path(folder)
+        dirs[:] = sorted(
+            d for d in dirs if not (base / d).is_symlink() and (base / d).resolve() != output
+        )
+        for name in sorted(names):
+            source = base / name
+            if source.is_symlink() or source.suffix.lower() not in EXTENSIONS:
+                continue
+            print(f"Inspecting {source.relative_to(root)}", file=sys.stderr)
+            row = {"source": source.relative_to(root).as_posix(), "status": "error"}
+            try:
+                stat = source.stat()
+                info = probe(source)
+                reason = skip_reason(info)
+                row.update(
+                    bytes=stat.st_size,
+                    mtime_ns=stat.st_mtime_ns,
+                    codec=next(
+                        (
+                            s.get("codec_name")
+                            for s in info["streams"]
+                            if s.get("codec_type") == "video"
+                        ),
+                        None,
+                    ),
+                )
+                if reason:
+                    row.update(status="skip", reason=reason)
+                else:
+                    row.update(status="ready", duration=duration(info))
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                row["reason"] = str(error)
+            queue["files"].append(row)
+    return queue
+
+
+def paths(queue, row, check_source=True):
+    root, output = Path(queue["input"]).resolve(), Path(queue["output"]).resolve()
+    relative = Path(row["source"])
+    source = (root / relative).resolve()
+    dest = (output / relative.parent / f"{relative.name}.{queue['codec']}.mkv").resolve()
+    if root == output or relative.is_absolute() or ".." in relative.parts:
+        raise ValueError("Queue path is outside the input/output folders")
+    if not source.is_relative_to(root) or not dest.is_relative_to(output):
+        raise ValueError("Queue path is outside the input/output folders")
+    if check_source:
+        stat = source.stat()
+        if stat.st_size != row["bytes"] or stat.st_mtime_ns != row["mtime_ns"]:
+            raise ValueError(f"Source changed since scan; scan again: {source}")
+    return source, dest
+
+
+def command(source, dest, codec, quality):
+    return [
+        "ffmpeg",
+        "-hide_banner",
+        "-nostdin",
+        "-n",
+        "-i",
+        str(source),
+        "-map",
+        "0",
+        "-map_metadata",
+        "0",
+        "-map_chapters",
+        "0",
+        "-c",
+        "copy",
+        "-c:v:0",
+        ENCODERS[codec],
+        "-preset:v:0",
+        "p6",
+        "-tune:v:0",
+        "hq",
+        "-rc:v:0",
+        "vbr",
+        "-cq:v:0",
+        str(quality),
+        "-b:v:0",
+        "0",
+        str(dest),
+    ]
+
+
+def publish(temp, dest):
+    try:
+        os.link(temp, dest)  # Atomic publication without overwriting on NTFS/ext4.
+    except FileExistsError:
+        raise
+    except OSError:
+        # USB/network filesystems may not support hard links.
+        with dest.open("xb") as target:
+            try:
+                with temp.open("rb") as source:
+                    shutil.copyfileobj(source, target)
+            except BaseException:
+                target.close()
+                dest.unlink()
+                raise
+
+
+def check_unchanged(source, before):
+    after = source.lstat()
+    if not os.path.samestat(before, after) or (before.st_size, before.st_mtime_ns) != (
+        after.st_size,
+        after.st_mtime_ns,
+    ):
+        raise ValueError("Source changed during encoding/validation; scan again")
+
+
+def log_path_for(queue, dest):
+    output = Path(queue["output"]).resolve()
+    log = (output / "_logs" / dest.relative_to(output)).with_suffix(".log").resolve()
+    if not log.is_relative_to(output / "_logs"):
+        raise ValueError("Log path is outside the output folder's _logs directory")
+    return log
+
+
+def relocate_logs(queue, deadline=None):
+    for row in queue["files"]:
+        remaining_time(deadline)
+        _, dest = paths(queue, row, check_source=False)
+        old = dest.with_suffix(".log")
+        if old.is_file():
+            log = log_path_for(queue, dest)
+            log.parent.mkdir(parents=True, exist_ok=True)
+            publish(old, log)
+            old.unlink()
+            print(f"Moved log: {old} -> {log}")
+
+
+def encode_one(
+    source,
+    dest,
+    codec,
+    quality,
+    expected_duration,
+    delete_original=False,
+    log_path=None,
+    deadline=None,
+):
+    before = source.stat()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    log = (
+        log_path if log_path is not None else dest.parent / "_logs" / dest.with_suffix(".log").name
+    )
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a", encoding="utf-8") as handle:
+        with tempfile.TemporaryDirectory(prefix=".transcode-", dir=dest.parent) as folder:
+            temp = Path(folder) / "video.mkv"
+            cmd = command(source, temp, codec, quality)
+            handle.write(json.dumps(cmd, ensure_ascii=False) + "\n")
+            handle.flush()
+            try:
+                run_subprocess(cmd, stdout=handle, stderr=handle, check=True, deadline=deadline)
+                info = probe(temp, deadline=deadline)
+                videos = [s for s in info["streams"] if s.get("codec_type") == "video"]
+                if len(videos) != 1 or videos[0].get("codec_name") != codec:
+                    raise ValueError("Output codec validation failed")
+                if abs(duration(info) - expected_duration) > max(2, expected_duration * 0.01):
+                    raise ValueError("Output duration differs from source")
+                check_unchanged(source, before)
+                output_bytes = temp.stat().st_size
+                if output_bytes >= source.stat().st_size:
+                    handle.write("No size saving; discarded encoded output.\n")
+                    print(f"No size saving: {source}")
+                    return "no_size_saving"
+                if delete_original:
+                    # Full video/audio decoding is required before discarding the source.
+                    run_subprocess(
+                        [
+                            "ffmpeg",
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-xerror",
+                            "-nostdin",
+                            "-i",
+                            str(temp),
+                            "-map",
+                            "0:v:0",
+                            "-map",
+                            "0:a?",
+                            "-f",
+                            "null",
+                            "-",
+                        ],
+                        stdout=handle,
+                        stderr=handle,
+                        check=True,
+                        deadline=deadline,
+                    )
+                remaining_time(deadline)
+                publish(temp, dest)
+                if delete_original:
+                    with dest.open("r+b") as saved:
+                        os.fsync(saved.fileno())
+                    check_unchanged(source, before)
+                    source.unlink()
+                    handle.write(f"Deleted original: {source}\n")
+                    print(f"Deleted original: {source}", flush=True)
+                reduction_bytes = before.st_size - output_bytes
+                return {
+                    "output_bytes": output_bytes,
+                    "reduction_gb": round(reduction_bytes / 1_000_000_000, 9),
+                    "reduction_percent": round(reduction_bytes / before.st_size * 100, 2),
+                }
+            except BaseException as error:
+                handle.write(f"Failed: {error}\n")
+                raise
+
+
+def save_queue(path, queue):
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
+            json.dump(queue, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def format_size(size):
+    for scale, unit in ((1e9, "GB"), (1e6, "MB"), (1e3, "KB")):
+        if abs(size) >= scale:
+            return f"{size / scale:.2f} {unit}"
+    return f"{size} B"
+
+
+def print_stats(files, label="Compression statistics", show_files=True):
+    print(f"\n{label}:", flush=True)
+    original_total = output_total = count = 0
+    header_printed = False
+    for row in files:
+        if row.get("output_bytes") is None:
+            continue
+        original, output = row["bytes"], row["output_bytes"]
+        if (
+            not isinstance(original, int)
+            or not isinstance(output, int)
+            or original <= 0
+            or output < 0
+        ):
+            raise ValueError(f"Invalid saved byte sizes for {row['source']}")
+        saved = original - output
+        if show_files and row["status"] != "skip":
+            if not header_printed:
+                print(f"{'File':36}  {'Original':>9}  {'Output':>9}  {'Saved':>9}  {'Saved %':>7}")
+                print(f"{'-' * 36}  {'-' * 9}  {'-' * 9}  {'-' * 9}  {'-' * 7}")
+                header_printed = True
+            name = row["source"].replace("\\", "/").rsplit("/", 1)[-1]
+            if len(name) > 36:
+                name = name[:22] + "..." + name[-11:]
+            percent_text = f"{saved / original * 100:.2f}%"
+            print(
+                f"{name:36}  {format_size(original):>9}  {format_size(output):>9}  "
+                f"{format_size(saved):>9}  {percent_text:>7}"
+            )
+        original_total += original
+        output_total += output
+        count += 1
+    saved_total = original_total - output_total
+    percent = saved_total / original_total * 100 if original_total else 0
+    print(f"\nTotal: {count} file{'s' if count != 1 else ''}")
+    print(f"Size:  {format_size(original_total)} -> {format_size(output_total)}")
+    print(f"Saved: {format_size(saved_total)} ({percent:.2f}%)", flush=True)
+    if show_files:
+        skipped = sum(row["status"] == "skip" for row in files)
+        print(
+            f"Skipped: {skipped} | Without stats: {len(files) - count} (includes skipped)",
+            flush=True,
+        )
+
+
+def mark_missing_sources(queue, dry_run, queue_path, deadline=None):
+    missing = set()
+    changed = False
+    try:
+        for row in queue["files"]:
+            remaining_time(deadline)
+            source, _ = paths(queue, row, check_source=False)
+            try:
+                source.stat()
+            except FileNotFoundError:
+                missing.add(row["source"])
+                print(f"Missing, skipped: {source}", flush=True)
+                if not dry_run and row["status"] != "missing":
+                    row.update(status="missing", reason="Source file not found")
+                    changed = True
+    finally:
+        if changed and queue_path is not None:
+            save_queue(queue_path, queue)
+    return missing
+
+
+def run(
+    queue,
+    quality,
+    dry_run,
+    limit=None,
+    delete_original=False,
+    queue_path=None,
+    max_runtime=None,
+    stop_current=False,
+):
+    completed = []
+    deadline = time.monotonic() + max_runtime if max_runtime is not None else None
+    try:
+        return process_queue(
+            queue,
+            quality,
+            dry_run,
+            limit,
+            delete_original,
+            queue_path,
+            completed,
+            deadline,
+            stop_current,
+        )
+    except RuntimeLimitExceeded:
+        print(
+            "Maximum runtime reached; stopped. Completed outputs kept; unfinished source retained.",
+            flush=True,
+        )
+        return 124 if stop_current else 0
+    finally:
+        print_stats(completed, label="This run", show_files=False)
+        print_stats(queue.get("files", []), label="Overall queue")
+
+
+def process_queue(
+    queue,
+    quality,
+    dry_run,
+    limit,
+    delete_original,
+    queue_path,
+    completed,
+    deadline=None,
+    stop_current=False,
+):
+    if queue.get("version") != 1 or queue.get("codec") not in ENCODERS:
+        raise ValueError("Unsupported queue version or codec")
+    try:
+        missing = mark_missing_sources(queue, dry_run, queue_path, deadline=deadline)
+    except (OSError, ValueError) as error:
+        print(f"FAILED to check/save missing sources: {error}; stopping batch.", file=sys.stderr)
+        return 1
+    if not dry_run:
+        try:
+            relocate_logs(queue, deadline=deadline)
+        except (OSError, ValueError) as error:
+            print(
+                f"FAILED to move old logs: {error}; stopping batch. Existing logs kept.",
+                file=sys.stderr,
+            )
+            return 1
+    failures = 0
+    attempted = 0
+    for row in queue["files"]:
+        if deadline is not None and time.monotonic() >= deadline:
+            if stop_current:
+                raise RuntimeLimitExceeded("Maximum runtime reached")
+            print("Maximum runtime reached; no further files will be started.", flush=True)
+            break
+        if limit is not None and attempted >= limit:
+            break
+        if row["status"] != "ready" or row["source"] in missing:
+            continue
+        try:
+            source, dest = paths(queue, row, check_source=False)
+            if dest.exists():
+                print(f"Exists, skipped: {dest}")
+                continue
+            source, dest = paths(queue, row)
+            # Path checks on network drives can consume the remaining time budget.
+            if not stop_current and deadline is not None and time.monotonic() >= deadline:
+                print("Maximum runtime reached; no further files will be started.", flush=True)
+                break
+            attempted += 1
+            print(f"{source} -> {dest}", flush=True)
+            if dry_run:
+                cmd = command(source, dest, queue["codec"], quality)
+                print(subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd))
+                if delete_original:
+                    print(f"Would delete original after successful validation: {source}")
+            else:
+                result = encode_one(
+                    source,
+                    dest,
+                    queue["codec"],
+                    quality,
+                    row["duration"],
+                    delete_original=delete_original,
+                    log_path=log_path_for(queue, dest),
+                    deadline=deadline if stop_current else None,
+                )
+                if result == "no_size_saving":
+                    row.update(status="skip", reason=f"No size saving at quality {quality}")
+                elif isinstance(result, dict):
+                    row.update(result)
+                    completed.append(row.copy())
+                else:
+                    continue
+                if queue_path is not None:
+                    try:
+                        save_queue(queue_path, queue)
+                    except OSError as error:
+                        print(
+                            f"FAILED to save queue {queue_path}: {error}; stopping batch.",
+                            file=sys.stderr,
+                        )
+                        return 1
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            failures += 1
+            print(
+                f"FAILED {row['source']}: {error}. See the output folder's _logs subfolder if created.",
+                file=sys.stderr,
+            )
+    return int(failures > 0)
+
+
+def positive_int(value):
+    try:
+        number = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a positive integer") from error
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def runtime_seconds(value):
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([smh])", value.strip().lower())
+    if match:
+        seconds = float(match[1]) * {"s": 1, "m": 60, "h": 3600}[match[2]]
+        if math.isfinite(seconds) and seconds > 0:
+            return seconds
+    raise argparse.ArgumentTypeError("use a positive duration such as 8h, 35m, or 90s")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__ or "Scan and GPU-transcode videos; originals are kept by default."
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+    scan_parser = sub.add_parser("scan", help="recursively inspect videos and write a JSON queue")
+    scan_parser.add_argument("input", type=Path)
+    scan_parser.add_argument("output", type=Path)
+    scan_parser.add_argument("--queue", type=Path, default=Path("queue.json"))
+    scan_parser.add_argument("--codec", choices=ENCODERS, default="av1")
+    run_parser = sub.add_parser("run", help="encode entries marked ready; NVIDIA GPU required")
+    run_parser.add_argument("queue", type=Path)
+    run_parser.add_argument("--dry-run", action="store_true")
+    run_parser.add_argument(
+        "--max-runtime",
+        type=runtime_seconds,
+        metavar="DURATION",
+        help="stop starting files after this duration, e.g. 8h or 35m; finish current file",
+    )
+    run_parser.add_argument(
+        "--stop-current",
+        action="store_true",
+        help="interrupt the current encode/validation when --max-runtime is reached",
+    )
+    run_parser.add_argument(
+        "--delete-original",
+        action="store_true",
+        help="permanently delete source after a smaller output is validated and saved",
+    )
+    run_parser.add_argument("--quality", type=int, default=28, choices=range(0, 52), metavar="0-51")
+    run_parser.add_argument(
+        "--limit",
+        type=positive_int,
+        metavar="N",
+        help="attempt at most N encodes; skipped/existing outputs do not count (default: unlimited)",
+    )
+    stats_parser = sub.add_parser(
+        "stats", help="print saved per-file and overall compression statistics"
+    )
+    stats_parser.add_argument("queue", type=Path)
+    args = parser.parse_args()
+    if args.action == "run" and args.stop_current and args.max_runtime is None:
+        parser.error("--stop-current requires --max-runtime")
+    try:
+        if args.action == "stats":
+            with args.queue.open(encoding="utf-8") as handle:
+                queue = json.load(handle)
+            if queue.get("version") != 1:
+                raise ValueError("Unsupported queue version")
+            print_stats(queue["files"])
+            return 0
+        required = ["ffprobe"]
+        if args.action == "run" and not args.dry_run:
+            required.append("ffmpeg")
+        for tool in required:
+            if not shutil.which(tool):
+                raise ValueError(f"{tool} is missing from PATH; see README.md for installation")
+        if args.action == "scan":
+            queue = scan(args.input, args.output, args.codec)
+            with args.queue.open("x", encoding="utf-8") as handle:
+                json.dump(queue, handle, indent=2, ensure_ascii=False)
+                handle.write("\n")
+            print(f"Queue: {args.queue}; {dict(Counter(r['status'] for r in queue['files']))}")
+            return int(any(r["status"] == "error" for r in queue["files"]))
+        with args.queue.open(encoding="utf-8") as handle:
+            queue = json.load(handle)
+        if not args.dry_run:
+            encoder = ENCODERS[queue["codec"]]
+            check = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nostdin",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=size=640x360:rate=1",
+                    "-frames:v",
+                    "1",
+                    "-c:v",
+                    encoder,
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                check=False,
+            )
+            if check.returncode:
+                raise ValueError(
+                    f"GPU encoder {encoder} is unavailable. Check your NVIDIA GPU/driver "
+                    f"and FFmpeg build. No CPU fallback.\n{check.stderr}"
+                )
+        return run(
+            queue,
+            args.quality,
+            args.dry_run,
+            limit=args.limit,
+            delete_original=args.delete_original,
+            queue_path=args.queue,
+            max_runtime=args.max_runtime,
+            stop_current=args.stop_current,
+        )
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print(
+            "Interrupted; unfinished temporary output removed. Completed outputs kept.",
+            file=sys.stderr,
+        )
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

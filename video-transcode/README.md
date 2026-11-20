@@ -1,0 +1,284 @@
+# GPU video transcoding for Windows and Linux
+
+A standalone Python 3.10+ script with no Python package dependencies. Recursively
+inspect a folder, review an editable JSON queue, then encode videos sequentially
+with NVIDIA NVENC. AV1 is the default; HEVC is available for playback compatibility.
+Encoding uses the GPU; decoding uses the CPU to accommodate more input formats.
+AMD and Intel GPUs are not supported by this version.
+
+## Install prerequisites
+
+Install Python 3.10+ and a current NVIDIA driver. The GPU must support encoding
+the selected codec. This script tests the selected encoder before starting a batch;
+there is no CPU encoding fallback. Listing an encoder in FFmpeg alone does not
+establish hardware support. See [NVIDIA's FFmpeg guide](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/ffmpeg-with-nvidia-gpu/index.html).
+
+Windows PowerShell:
+
+```powershell
+winget install --id Gyan.FFmpeg --exact
+```
+
+The package ID is listed in [Microsoft's WinGet manifests](https://github.com/microsoft/winget-pkgs/tree/master/manifests/g/Gyan/FFmpeg).
+Reopen the terminal afterward. If installing manually, add the directory containing
+both `ffmpeg.exe` and `ffprobe.exe` to PATH. Run the script with `py -3`.
+
+Ubuntu/Debian Linux:
+
+```bash
+sudo apt-get update
+sudo apt-get install ffmpeg
+```
+
+For other distributions, use their FFmpeg package or a build linked from the
+[FFmpeg download page](https://ffmpeg.org/download.html). Ensure NVENC is enabled.
+Run the script with `python3`.
+
+Check prerequisites on either platform:
+
+```text
+ffmpeg -version
+ffprobe -version
+nvidia-smi
+ffmpeg -h encoder=av1_nvenc
+```
+
+## Scan, review, run
+
+Windows (run from the directory containing the script):
+
+```powershell
+py -3 video_transcode.py scan "D:\Videos" "D:\Videos-compressed" --queue queue.json
+py -3 video_transcode.py run queue.json --dry-run
+py -3 video_transcode.py run queue.json --quality 28
+```
+
+Linux:
+
+```bash
+python3 video_transcode.py scan "/media/videos" "/media/videos-compressed" --queue queue.json
+python3 video_transcode.py run queue.json --dry-run
+python3 video_transcode.py run queue.json --quality 28
+```
+
+The queue includes relative source paths, original codec, byte size, modification
+time, duration for candidates, and `ready`, `skip`, `missing`, or `error` status with reasons.
+Open it in a text editor and change unwanted entries from `ready` to `skip` or
+remove their entries. Keep other fields unchanged. A queue contains absolute root
+paths and must be regenerated when switching machines or operating systems.
+The scan refuses to replace an existing queue; use a new queue filename to rescan.
+
+To test five files first:
+
+```bash
+python3 video_transcode.py run queue.json --limit 5 --dry-run
+python3 video_transcode.py run queue.json --limit 5
+```
+
+On Windows use `py -3` instead of `python3`. The limit counts encoding attempts
+in queue order, including failures and outputs discarded for no size saving.
+Entries marked `skip`/`missing`/`error` and existing outputs do not count. Dry runs preview
+the same selection. Omit `--limit` to process all remaining entries. No-size-saving
+results are marked `skip` with a reason and saved immediately to the queue, so
+reruns skip them. Failed encodes remain `ready` for retry; completed outputs are
+skipped based on their existence. Dry runs never modify the queue.
+
+Limit the processing time with `--max-runtime`:
+
+```bash
+python3 video_transcode.py run q.json --max-runtime 8h
+python3 video_transcode.py run q.json --max-runtime 35m
+```
+
+On Windows use `py -3` instead of `python3`. Durations need a positive number
+and unit: `h` for hours, `m` for minutes, or `s` for seconds. Decimal values such
+as `1.5h` are supported. Without this option, runtime is unlimited.
+
+**By default, the current file finishes.** Once the budget expires, the script
+finishes that file's encoding, validation, publication, and queue update, then
+stops before starting another. This avoids wasting encoding work but can run
+past the specified duration by the time needed to finish the current file.
+
+For a stricter cutoff that interrupts active encoding or validation, opt in:
+
+```bash
+python3 video_transcode.py run q.json --max-runtime 35m --stop-current
+```
+
+`--stop-current` requires `--max-runtime`. FFmpeg/ffprobe are terminated when the
+budget expires; unfinished temporary output is removed, the original is kept,
+and the interrupted entry remains `ready` to retry from the beginning. Already
+completed outputs and saved statistics are retained. Cleanup, output publication
+already in progress, queue writes, and the final statistics report may extend
+past the cutoff; blocked filesystem operations cannot be forcibly interrupted.
+
+The timer starts after the initial dependency/GPU check and includes queue checks,
+log relocation, and transcoding. Both modes print the usual summary when stopping.
+The time and file-count limits can be combined; whichever is reached first stops
+new work. A normal finish-current time stop returns `0` unless earlier files
+failed; an interrupted `--stop-current` run returns `124`.
+
+Before processing, a real run checks all entries for absent source files and
+marks them `missing` with reason `Source file not found`, saving those changes
+before encoding starts. Missing sources are skipped without making the run fail
+or consuming `--limit`. This includes originals removed by `--delete-original`;
+their saved compression data and existing outputs are retained. Other access
+errors are reported as errors, not treated as missing files. If a source returns,
+set its status back to `ready` to retry it. Dry runs report missing files without
+changing their saved status.
+
+After each successful transcode, the queue entry also records `output_bytes`,
+`reduction_gb`, and `reduction_percent`. The existing `bytes` field retains the
+original size, including when `--delete-original` removes the source. GB uses
+decimal units (1 GB = 1,000,000,000 bytes); percentage is rounded to two decimal
+places. For example, a 2 GB original reduced to 1.2 GB records:
+
+```json
+{
+  "bytes": 2000000000,
+  "output_bytes": 1200000000,
+  "reduction_gb": 0.8,
+  "reduction_percent": 40.0
+}
+```
+
+Statistics are saved immediately after each successful transcode. Existing
+outputs are skipped without backfilling statistics; failed and no-saving attempts
+do not record successful-output statistics.
+
+Every run prints per-file saved compression statistics, totals for successful
+transcodes in **this run**, and cumulative **overall queue** totals. Summaries also
+print when processing fails or is interrupted. Per-file rows use a compact table
+with basename-only filenames, shortened to 36 characters with `...` in the middle
+when needed; full filenames remain in the JSON. Sizes use decimal GB/MB/KB with
+two decimal places. Skipped entries and entries without saved statistics are
+omitted from the table. A blank line separates file rows from overall totals.
+
+The summary shows the number of skipped entries and entries without saved
+statistics. These counts overlap: **Without stats includes skipped entries** that
+have no recorded output size. It is not strictly an unprocessed count; it can
+also include missing files, errors, or older outputs without recorded sizes.
+Totals include all entries with recorded original and output byte sizes, even
+when their file row is hidden due to a manual skip. A missing source does not
+erase recorded savings. The overall percentage is `(total original - total output) / total
+original * 100`, not an average of individual percentages. Dry runs show zero
+new transcodes and the previously recorded queue totals. Repeated runs do not
+count earlier transcodes again in the current run's totals.
+
+To print saved per-file and overall statistics without transcoding:
+
+```bash
+python3 video_transcode.py stats q.json
+```
+
+On Windows use `py -3 video_transcode.py stats q.json`. This command needs only
+Python and the JSON file: it does not require FFmpeg or a GPU, inspect media paths,
+update statuses, move logs, or modify the queue. The totals reflect saved records,
+not a live audit of existing output files.
+
+Queue updates use an atomic replacement to avoid partial JSON on interruption.
+If saving fails, the batch reports an error and stops, preserving the previous
+queue file. Do not edit the queue or run another batch against it while processing.
+To retry a no-saving entry with a different quality, change its status back to
+`ready` before running. Previously recorded manual skips are preserved.
+
+To permanently delete each original after successful transcoding, opt in with:
+
+```bash
+python3 video_transcode.py run queue.json --limit 5 --delete-original
+```
+
+Without `--delete-original`, originals are kept. With it, the script first requires
+a smaller output with the expected codec and duration, fully decodes its video and
+audio to check for errors, publishes it without overwriting, and flushes the saved
+file to disk. It then checks the source identity, size, and modification time again
+before deleting it. This extra decode adds processing time and does not assess
+visual quality. Deletion is permanent, bypassing the Recycle Bin/Trash; keep a
+backup if you may need the original quality or metadata.
+
+Dry runs never delete files. Skipped/existing outputs, encoding/validation failures,
+and no-saving attempts keep their originals. An error flushing the output or
+deleting the source is logged and returns a failure; an already published output
+is kept. Reruns skip existing outputs even when the original was deleted, and do
+not delete originals merely because an output already exists. Source folders
+must remain in place to resume the queue.
+
+For HEVC, add `--codec hevc` to the **scan** command. Choose a new output folder
+or queue name for experiments. Quality is CQ: lower values improve quality and
+increase file size; higher values reduce file size. Start at 28, inspect a few
+outputs, and adjust. Values are not directly comparable between codecs. GPU
+encoding prioritizes speed and may compress less efficiently than slow CPU encoding.
+
+## Behavior, safety, and limits
+
+- Folder structure is retained: `nested/movie.mp4` becomes
+  `nested/movie.mp4.av1.mkv`. The original extension stays in the filename to
+  avoid collisions between similarly named inputs.
+- Input files are never overwritten; they are deleted only with `--delete-original`.
+  Existing outputs are skipped,
+  without being revalidated; rerunning resumes remaining files. Only this tool's
+  temporary files are deleted. Force termination or power loss may leave
+  `.transcode-*` directories to remove manually.
+- Audio, subtitles, attachments, chapters, and ordinary container metadata are
+  copied where Matroska supports them. Unsupported streams, such as MP4 `mov_text`
+  subtitles, cause a logged failure; they are not silently dropped. Reencoding
+  cannot preserve every codec-specific metadata field.
+- HEVC/AV1 sources, detected HDR/Dolby Vision, multiple video streams (including
+  cover images), missing durations, symlinks, and unknown extensions are skipped
+  or reported. This is a conservative SDR workflow, not an HDR archival tool.
+- Scanning reads metadata with ffprobe; it does not decode complete inputs.
+  Output checks require a successful FFmpeg exit, the intended video codec,
+  and duration within two seconds or 1% of the source, whichever is larger.
+  These checks do not prove perceptual quality or every frame's integrity.
+- Outputs without a size saving are discarded, recorded in the log, and marked
+  `skip` in the saved queue with the quality setting used.
+  Reencoding is lossy: watch sample outputs before processing a large library.
+  Before enabling deletion, review sample outputs for quality, audio, subtitles,
+  and playback support.
+- Temporary encodes live beside the destination. Publication never replaces an
+  existing file. On filesystems without hard links, publication uses an exclusive
+  copy and can temporarily require twice the encoded file size in free space.
+  A power loss during that fallback can leave a partial final file; verify it
+  before resuming, since existing outputs are skipped.
+- Changed source size or modification time blocks encoding. Do not modify source
+  files while a batch is running. Use trusted local queues and output directories;
+  the queue and logs contain local filenames. No credentials or network services
+  are used by the script.
+
+Each attempt appends FFmpeg diagnostics and any original deletion to
+`OUTPUT/_logs/<relative folder>/movie.mp4.av1.log`. The source folder structure
+is preserved under `_logs` so duplicate filenames have separate logs. On real
+runs, old logs beside outputs are moved into `_logs` for every entry referenced
+by the queue, including skipped/completed entries, before encoding begins.
+Other files are left alone. If both old and new log files exist, the batch stops
+with an error and keeps both; merge or rename them before retrying. Dry runs
+do not move or create logs. This layout applies to successes, failures, no-saving
+results, and deletion diagnostics. The console reports scans, current files,
+skips, failures, and deletions. A failed file does
+not stop the remaining queue. Exit codes: `0` completed (including skips/no saving),
+`1` errors, `2` invalid CLI arguments, `124` strict runtime cutoff, `130` interrupted.
+A scan with probe errors
+still saves the queue and returns `1`; inspect those entries before continuing.
+
+## Development and verification
+
+```bash
+uv venv .venv
+uv pip install --python .venv/bin/python ruff==0.17.6
+.venv/bin/python -m unittest discover -s tests
+.venv/bin/ruff check .
+.venv/bin/ruff format --check .
+```
+
+On Windows, replace `.venv/bin/python` with `.venv\Scripts\python.exe` and
+`.venv/bin/ruff` with `.venv\Scripts\ruff.exe`. Ruff includes security rules;
+subprocess argument lists deliberately use PATH binaries without a shell.
+
+Validation here: Linux automated tests, lint/security rules, formatting, real
+NVENC AV1/HEVC synthetic video encoding, output metadata checks, and full decode
+of the resulting synthetic outputs. Windows runtime validation is still needed.
+
+In the current Linux environment FFmpeg was installed under `~/.local/opt/ffmpeg`,
+with `ffmpeg`/`ffprobe` links in `~/.local/bin`, using a BtbN build linked from the
+FFmpeg download page and checked against the release API's SHA-256 digest.
+Add `~/.local/bin` to PATH if it is not already there.

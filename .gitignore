@@ -1,0 +1,33 @@
+# Bash history and logs
+.bash_history
+.bash_sessions/
+*.log
+
+# Local environment settings
+.env
+.env.*
+!.env.example
+!.env.*.example
+!.env.sample
+!.env.template
+
+# Python bytecode and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Python test, lint, and coverage output
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+
+# Python packaging output
+/build/
+/dist/
+*.egg-info/

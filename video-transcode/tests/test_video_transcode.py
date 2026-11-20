@@ -1,0 +1,940 @@
+"""Test queue selection, path safety, and failure handling without a GPU."""
+
+import argparse
+import io
+import json
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+import video_transcode as vt
+
+
+def metadata(codec="h264", **extra):
+    return {
+        "streams": [{"codec_type": "video", "codec_name": codec, **extra}],
+        "format": {"duration": "10"},
+    }
+
+
+def fake_ffmpeg(cmd, **kwargs):
+    if cmd[-1] != "-":
+        Path(cmd[-1]).write_bytes(b"encoded")
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "input"
+        self.root.mkdir()
+        self.output = self.root / "converted"
+
+    def source(self, name="nested/movie name.mp4"):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"source" * 100)
+        return path
+
+    def queue(self):
+        with patch.object(vt, "probe", return_value=metadata()):
+            return vt.scan(self.root, self.output, "av1")
+
+    def test_recursive_scan_excludes_outputs_and_handles_spaces(self):
+        self.source("nested/a ü.MP4")
+        self.source("converted/previous.mp4")
+        self.source("ignore.txt")
+        queue = self.queue()
+        self.assertEqual([r["source"] for r in queue["files"]], ["nested/a ü.MP4"])
+        self.assertEqual(queue["files"][0]["status"], "ready")
+        self.assertNotIn("reduction_gb", queue["files"][0])
+
+    def test_efficient_codecs_hdr_and_multiple_video_are_skipped(self):
+        for info in (
+            metadata("hevc"),
+            metadata("av1"),
+            metadata(color_transfer="smpte2084"),
+            metadata(side_data_list=[{"side_data_type": "DOVI configuration record"}]),
+            {"streams": metadata()["streams"] * 2},
+        ):
+            with self.subTest(info=info):
+                self.assertIsNotNone(vt.skip_reason(info))
+
+    def test_probe_failure_recorded_and_other_files_scanned(self):
+        self.source("a.mp4")
+        self.source("b.mp4")
+        with patch.object(vt, "probe", side_effect=[ValueError("bad video"), metadata()]):
+            queue = vt.scan(self.root, self.output, "av1")
+        self.assertEqual([r["status"] for r in queue["files"]], ["error", "ready"])
+
+    def test_command_uses_gpu_and_copies_other_streams(self):
+        cmd = vt.command(Path("a b.mp4"), Path("out.mkv"), "av1", 30)
+        self.assertIn("av1_nvenc", cmd)
+        self.assertIn("copy", cmd)
+        self.assertIn("a b.mp4", cmd)
+        self.assertNotIn("libsvtav1", cmd)
+        self.assertIn("-n", cmd)
+
+    def test_path_escape_and_modified_source_rejected(self):
+        source = self.source()
+        queue = self.queue()
+        row = queue["files"][0]
+        source.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            vt.paths(queue, row)
+        row["source"] = "../escape.mp4"
+        with self.assertRaisesRegex(ValueError, "outside"):
+            vt.paths(queue, row)
+
+    def test_same_output_as_input_rejected(self):
+        with self.assertRaises(ValueError):
+            vt.scan(self.root, self.root, "av1")
+
+    def test_dry_run_does_not_write_or_encode(self):
+        self.source()
+        queue = self.queue()
+        with patch.object(vt, "encode_one") as encode:
+            self.assertEqual(vt.run(queue, 30, True), 0)
+        encode.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_failed_encode_does_not_publish_or_remove_original(self):
+        source = self.source()
+        queue = self.queue()
+        with patch.object(
+            vt.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "ffmpeg")
+        ):
+            self.assertEqual(vt.run(queue, 30, False), 1)
+        self.assertEqual(source.read_bytes(), b"source" * 100)
+        self.assertFalse(list(self.output.rglob("*.mkv")))
+        self.assertEqual(queue["files"][0]["status"], "ready")
+        log = self.output / "_logs/nested/movie name.mp4.av1.log"
+        self.assertTrue(log.is_file())
+        self.assertFalse((self.output / "nested/movie name.mp4.av1.log").exists())
+
+    def test_success_validates_and_publishes_smaller_output(self):
+        source = self.source()
+        queue = self.queue()
+
+        def fake_encode(cmd, **kwargs):
+            Path(cmd[-1]).write_bytes(b"encoded")
+
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_encode),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+        ):
+            self.assertEqual(vt.run(queue, 30, False), 0)
+        self.assertEqual(len(list(self.output.rglob("*.mkv"))), 1)
+        self.assertTrue(source.exists())
+        self.assertEqual(queue["files"][0]["output_bytes"], 7)
+        self.assertEqual(queue["files"][0]["reduction_gb"], 0.000000593)
+        self.assertEqual(queue["files"][0]["reduction_percent"], 98.83)
+
+    def test_existing_output_never_overwritten(self):
+        self.source()
+        queue = self.queue()
+        _, dest = vt.paths(queue, queue["files"][0])
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(b"existing")
+        with patch.object(vt, "encode_one") as encode:
+            self.assertEqual(vt.run(queue, 30, False), 0)
+        encode.assert_not_called()
+        self.assertEqual(dest.read_bytes(), b"existing")
+
+    def test_queue_is_json_serializable(self):
+        self.source()
+        json.dumps(self.queue())
+
+    def test_larger_output_is_discarded(self):
+        source = self.source()
+        for size in (source.stat().st_size, source.stat().st_size + 1):
+            with self.subTest(size=size):
+                queue = self.queue()
+
+                def fake_encode(cmd, **kwargs):
+                    Path(cmd[-1]).write_bytes(b"x" * size)
+
+                with (
+                    patch.object(vt.subprocess, "run", side_effect=fake_encode),
+                    patch.object(vt, "probe", return_value=metadata("av1")),
+                ):
+                    self.assertEqual(vt.run(queue, 30, False), 0)
+                self.assertFalse(list(self.output.rglob("*.mkv")))
+                self.assertEqual(queue["files"][0]["status"], "skip")
+                self.assertIn("No size saving", queue["files"][0]["reason"])
+
+    def test_truncated_output_is_rejected(self):
+        self.source()
+        queue = self.queue()
+
+        def fake_encode(cmd, **kwargs):
+            Path(cmd[-1]).write_bytes(b"encoded")
+
+        bad = metadata("av1")
+        bad["format"]["duration"] = "1"
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_encode),
+            patch.object(vt, "probe", return_value=bad),
+        ):
+            self.assertEqual(vt.run(queue, 30, False), 1)
+        self.assertFalse(list(self.output.rglob("*.mkv")))
+
+    def test_publication_without_hardlink_support(self):
+        source = self.source()
+        dest = source.with_suffix(".mkv")
+        with patch.object(vt.os, "link", side_effect=OSError("not supported")):
+            vt.publish(source, dest)
+            self.assertEqual(dest.read_bytes(), source.read_bytes())
+            with self.assertRaises(FileExistsError):
+                vt.publish(source, dest)
+
+    def test_edited_queue_can_skip_files(self):
+        self.source()
+        queue = self.queue()
+        queue["files"][0]["status"] = "skip"
+        with patch.object(vt, "encode_one") as encode:
+            self.assertEqual(vt.run(queue, 30, False), 0)
+        encode.assert_not_called()
+
+    def test_symlink_escape_rejected(self):
+        self.source()
+        queue = self.queue()
+        self.output.mkdir()
+        outside = Path(self.temp.name) / "elsewhere"
+        outside.mkdir()
+        try:
+            (self.output / "nested").symlink_to(outside, target_is_directory=True)
+        except OSError:
+            self.skipTest("Symlink creation requires permission on this platform")
+        with self.assertRaisesRegex(ValueError, "outside"):
+            vt.paths(queue, queue["files"][0])
+
+    def test_limit_counts_attempts_excluding_skips_and_existing_outputs(self):
+        for number in range(8):
+            self.source(f"{number}.mp4")
+        queue = self.queue()
+        queue["files"][0]["status"] = "skip"
+        _, dest = vt.paths(queue, queue["files"][1])
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(b"existing")
+        with patch.object(vt, "encode_one") as encode:
+            self.assertEqual(vt.run(queue, 28, False, limit=5), 0)
+        self.assertEqual(encode.call_count, 5)
+        self.assertEqual(
+            [call.args[0].name for call in encode.call_args_list],
+            [f"{number}.mp4" for number in range(2, 7)],
+        )
+
+    def test_failed_encodes_count_toward_limit(self):
+        for number in range(4):
+            self.source(f"{number}.mp4")
+        queue = self.queue()
+        with patch.object(vt, "encode_one", side_effect=ValueError("encode failed")) as encode:
+            self.assertEqual(vt.run(queue, 28, False, limit=2), 1)
+        self.assertEqual(encode.call_count, 2)
+
+    def test_dry_run_respects_limit_without_writing(self):
+        for number in range(4):
+            self.source(f"{number}.mp4")
+        queue = self.queue()
+        with patch.object(vt, "command", wraps=vt.command) as command:
+            self.assertEqual(vt.run(queue, 28, True, limit=2), 0)
+        self.assertEqual(command.call_count, 2)
+        self.assertFalse(self.output.exists())
+
+    def test_limit_accepts_only_positive_integers(self):
+        self.assertEqual(vt.positive_int("5"), 5)
+        for value in ("0", "-1", "five", "1.5"):
+            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
+                vt.positive_int(value)
+
+    def test_cli_forwards_limit(self):
+        self.source()
+        queue = self.queue()
+        queue_file = Path(self.temp.name) / "queue.json"
+        queue_file.write_text(json.dumps(queue), encoding="utf-8")
+        with (
+            patch.object(
+                vt.sys,
+                "argv",
+                ["video_transcode.py", "run", str(queue_file), "--dry-run", "--limit", "5"],
+            ),
+            patch.object(vt.shutil, "which", return_value="ffprobe"),
+            patch.object(vt, "run", return_value=0) as run,
+        ):
+            self.assertEqual(vt.main(), 0)
+        run.assert_called_once_with(
+            queue,
+            28,
+            True,
+            limit=5,
+            delete_original=False,
+            queue_path=queue_file,
+            max_runtime=None,
+            stop_current=False,
+        )
+
+    def test_delete_original_after_publishing_and_decoding(self):
+        source = self.source()
+        queue = self.queue()
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg) as ffmpeg,
+            patch.object(vt, "probe", return_value=metadata("av1")),
+        ):
+            self.assertEqual(vt.run(queue, 28, False, delete_original=True), 0)
+        self.assertFalse(source.exists())
+        self.assertEqual(queue["files"][0]["reduction_gb"], 0.000000593)
+        self.assertEqual(queue["files"][0]["reduction_percent"], 98.83)
+        self.assertEqual(len(list(self.output.rglob("*.mkv"))), 1)
+        self.assertEqual(ffmpeg.call_count, 2)
+        self.assertIn("-xerror", ffmpeg.call_args.args[0])
+        self.assertIn("Deleted original", next(self.output.rglob("*.log")).read_text())
+        # A queue can be resumed even though its completed source no longer exists.
+        self.assertEqual(vt.run(queue, 28, False, delete_original=True), 0)
+
+    def test_delete_flag_dry_run_keeps_source(self):
+        source = self.source()
+        with patch.object(vt, "encode_one") as encode:
+            self.assertEqual(vt.run(self.queue(), 28, True, delete_original=True), 0)
+        self.assertTrue(source.exists())
+        encode.assert_not_called()
+
+    def test_delete_flag_keeps_source_when_output_exists(self):
+        source = self.source()
+        queue = self.queue()
+        _, dest = vt.paths(queue, queue["files"][0])
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(b"existing")
+        with patch.object(vt, "encode_one") as encode:
+            self.assertEqual(vt.run(queue, 28, False, delete_original=True), 0)
+        self.assertTrue(source.exists())
+        encode.assert_not_called()
+
+    def test_decode_failure_preserves_source(self):
+        source = self.source()
+
+        def fail_decode(cmd, **kwargs):
+            if cmd[-1] == "-":
+                raise subprocess.CalledProcessError(1, cmd)
+            fake_ffmpeg(cmd, **kwargs)
+
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fail_decode),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+        ):
+            self.assertEqual(vt.run(self.queue(), 28, False, delete_original=True), 1)
+        self.assertTrue(source.exists())
+
+    def test_delete_flag_keeps_source_on_no_saving_or_invalid_output(self):
+        source = self.source()
+        queue = self.queue()
+        for info, data in ((metadata("h264"), b"bad"), (metadata("av1"), b"large" * 1000)):
+            with self.subTest(info=info, size=len(data)):
+
+                def encode(cmd, **kwargs):
+                    Path(cmd[-1]).write_bytes(data)
+
+                with (
+                    patch.object(vt.subprocess, "run", side_effect=encode),
+                    patch.object(vt, "probe", return_value=info),
+                ):
+                    vt.run(queue, 28, False, delete_original=True)
+                self.assertTrue(source.exists())
+                self.assertFalse(list(self.output.rglob("*.mkv")))
+
+    def test_source_changed_during_decode_is_not_deleted(self):
+        source = self.source()
+        queue = self.queue()
+
+        def mutate_source(cmd, **kwargs):
+            fake_ffmpeg(cmd, **kwargs)
+            if cmd[-1] == "-":
+                source.write_bytes(b"new source contents")
+
+        with (
+            patch.object(vt.subprocess, "run", side_effect=mutate_source),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+        ):
+            self.assertEqual(vt.run(queue, 28, False, delete_original=True), 1)
+        self.assertEqual(source.read_bytes(), b"new source contents")
+
+    def test_publication_failure_keeps_source(self):
+        source = self.source()
+        queue = self.queue()
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+            patch.object(vt, "publish", side_effect=OSError("disk full")),
+        ):
+            self.assertEqual(vt.run(queue, 28, False, delete_original=True), 1)
+        self.assertTrue(source.exists())
+
+    def test_flush_failure_keeps_source_and_published_output(self):
+        source = self.source()
+        queue = self.queue()
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+            patch.object(vt.os, "fsync", side_effect=OSError("flush failed")),
+        ):
+            self.assertEqual(vt.run(queue, 28, False, delete_original=True), 1)
+        self.assertTrue(source.exists())
+        self.assertEqual(len(list(self.output.rglob("*.mkv"))), 1)
+
+    def test_unlink_failure_is_reported_and_output_kept(self):
+        source = self.source()
+        queue = self.queue()
+        original_unlink = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if path == source:
+                raise PermissionError("cannot delete source")
+            return original_unlink(path, *args, **kwargs)
+
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+            patch.object(Path, "unlink", autospec=True, side_effect=unlink),
+        ):
+            self.assertEqual(vt.run(queue, 28, False, delete_original=True), 1)
+        self.assertTrue(source.exists())
+        self.assertEqual(len(list(self.output.rglob("*.mkv"))), 1)
+
+    def test_cli_forwards_delete_flag(self):
+        self.source()
+        queue = self.queue()
+        queue_file = Path(self.temp.name) / "queue.json"
+        queue_file.write_text(json.dumps(queue), encoding="utf-8")
+        with (
+            patch.object(
+                vt.sys,
+                "argv",
+                ["video_transcode.py", "run", str(queue_file), "--dry-run", "--delete-original"],
+            ),
+            patch.object(vt.shutil, "which", return_value="ffprobe"),
+            patch.object(vt, "run", return_value=0) as run,
+        ):
+            self.assertEqual(vt.main(), 0)
+        run.assert_called_once_with(
+            queue,
+            28,
+            True,
+            limit=None,
+            delete_original=True,
+            queue_path=queue_file,
+            max_runtime=None,
+            stop_current=False,
+        )
+
+    def test_no_saving_persisted_before_next_file_and_skipped_on_reload(self):
+        source = self.source("a.mp4")
+        self.source("b.mp4")
+        self.source("c.mp4")
+        queue = self.queue()
+        queue["files"][2].update(status="skip", reason="manual skip")
+        queue_file = Path(self.temp.name) / "queue.json"
+        queue_file.write_text(json.dumps(queue), encoding="utf-8")
+        with patch.object(vt, "encode_one", side_effect=["no_size_saving", KeyboardInterrupt]):
+            with self.assertRaises(KeyboardInterrupt):
+                vt.run(queue, 28, False, queue_path=queue_file)
+        saved = json.loads(queue_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["files"][0]["status"], "skip")
+        self.assertIn("No size saving", saved["files"][0]["reason"])
+        self.assertEqual(saved["files"][1]["status"], "ready")
+        self.assertEqual(saved["files"][2], queue["files"][2])
+        self.assertTrue(source.exists())
+        with patch.object(vt, "encode_one") as encode:
+            self.assertEqual(vt.run(saved, 28, False, queue_path=queue_file), 0)
+        self.assertEqual(encode.call_count, 1)
+        self.assertEqual(encode.call_args.args[0].name, "b.mp4")
+
+    def test_dry_run_does_not_modify_queue_file(self):
+        self.source()
+        queue = self.queue()
+        queue_file = Path(self.temp.name) / "queue.json"
+        original = json.dumps(queue)
+        queue_file.write_text(original, encoding="utf-8")
+        with patch.object(vt, "save_queue") as save:
+            self.assertEqual(vt.run(queue, 28, True, queue_path=queue_file), 0)
+        save.assert_not_called()
+        self.assertEqual(queue_file.read_text(encoding="utf-8"), original)
+        self.assertEqual(queue["files"][0]["status"], "ready")
+
+    def test_queue_save_failure_preserves_old_queue_and_stops_batch(self):
+        self.source("a.mp4")
+        self.source("b.mp4")
+        queue = self.queue()
+        queue_file = Path(self.temp.name) / "queue.json"
+        original = json.dumps(queue)
+        queue_file.write_text(original, encoding="utf-8")
+        with (
+            patch.object(vt, "encode_one", return_value="no_size_saving") as encode,
+            patch.object(vt.os, "replace", side_effect=OSError("disk full")),
+        ):
+            self.assertEqual(vt.run(queue, 28, False, queue_path=queue_file), 1)
+        self.assertEqual(encode.call_count, 1)
+        self.assertEqual(queue_file.read_text(encoding="utf-8"), original)
+        self.assertFalse(list(queue_file.parent.glob("*.tmp")))
+
+    def test_success_savings_saved_to_queue(self):
+        self.source()
+        queue = self.queue()
+        queue_file = Path(self.temp.name) / "q.json"
+        queue_file.write_text(json.dumps(queue), encoding="utf-8")
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+        ):
+            self.assertEqual(vt.run(queue, 28, False, queue_path=queue_file), 0)
+        row = json.loads(queue_file.read_text(encoding="utf-8"))["files"][0]
+        self.assertEqual(row["bytes"], 600)
+        self.assertEqual(row["output_bytes"], 7)
+        self.assertEqual(row["reduction_gb"], 0.000000593)
+        self.assertEqual(row["reduction_percent"], 98.83)
+
+    def test_success_savings_persist_before_interruption(self):
+        self.source("a.mp4")
+        self.source("b.mp4")
+        queue = self.queue()
+        queue_file = Path(self.temp.name) / "q.json"
+        queue_file.write_text(json.dumps(queue), encoding="utf-8")
+        stats = {"output_bytes": 7, "reduction_gb": 0.000000593, "reduction_percent": 98.83}
+        with patch.object(vt, "encode_one", side_effect=[stats, KeyboardInterrupt]):
+            with self.assertRaises(KeyboardInterrupt):
+                vt.run(queue, 28, False, queue_path=queue_file)
+        saved = json.loads(queue_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["files"][0]["reduction_percent"], 98.83)
+        self.assertNotIn("reduction_percent", saved["files"][1])
+
+    def test_logs_preserve_subfolders_for_duplicate_filenames(self):
+        self.source("first/movie.mp4")
+        self.source("second/movie.mp4")
+        queue = self.queue()
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+        ):
+            self.assertEqual(vt.run(queue, 28, False), 0)
+        self.assertEqual(
+            sorted(p.relative_to(self.output).as_posix() for p in self.output.rglob("*.log")),
+            ["_logs/first/movie.mp4.av1.log", "_logs/second/movie.mp4.av1.log"],
+        )
+
+    def test_logs_append_existing_diagnostics_on_retry(self):
+        self.source()
+        queue = self.queue()
+        log = self.output / "_logs/nested/movie name.mp4.av1.log"
+        log.parent.mkdir(parents=True)
+        log.write_text("previous attempt\n", encoding="utf-8")
+        with patch.object(vt.subprocess, "run", side_effect=OSError("encoder failed")):
+            self.assertEqual(vt.run(queue, 28, False), 1)
+        self.assertIn("previous attempt", log.read_text(encoding="utf-8"))
+        self.assertIn("encoder failed", log.read_text(encoding="utf-8"))
+
+    def test_existing_logs_moved_even_for_skipped_entries(self):
+        self.source()
+        queue = self.queue()
+        queue["files"][0]["status"] = "skip"
+        _, dest = vt.paths(queue, queue["files"][0])
+        old = dest.with_suffix(".log")
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b"previous diagnostics\n")
+        with patch.object(vt, "encode_one") as encode:
+            self.assertEqual(vt.run(queue, 28, False), 0)
+        encode.assert_not_called()
+        self.assertFalse(old.exists())
+        self.assertEqual(
+            (self.output / "_logs/nested/movie name.mp4.av1.log").read_bytes(),
+            b"previous diagnostics\n",
+        )
+
+    def test_log_move_does_not_overwrite_existing_log(self):
+        self.source()
+        queue = self.queue()
+        _, dest = vt.paths(queue, queue["files"][0])
+        old = dest.with_suffix(".log")
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b"old")
+        new = self.output / "_logs/nested/movie name.mp4.av1.log"
+        new.parent.mkdir(parents=True)
+        new.write_bytes(b"new")
+        with patch.object(vt, "encode_one") as encode:
+            self.assertEqual(vt.run(queue, 28, False), 1)
+        encode.assert_not_called()
+        self.assertEqual(old.read_bytes(), b"old")
+        self.assertEqual(new.read_bytes(), b"new")
+
+    def test_dry_run_does_not_move_existing_logs(self):
+        self.source()
+        queue = self.queue()
+        _, dest = vt.paths(queue, queue["files"][0])
+        old = dest.with_suffix(".log")
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b"previous diagnostics")
+        self.assertEqual(vt.run(queue, 28, True), 0)
+        self.assertTrue(old.is_file())
+        self.assertFalse((self.output / "_logs").exists())
+
+    def test_missing_sources_saved_and_do_not_count_toward_limit(self):
+        missing = self.source("a.mp4")
+        self.source("b.mp4")
+        queue = self.queue()
+        missing.unlink()
+        queue_file = Path(self.temp.name) / "q.json"
+        queue_file.write_text(json.dumps(queue), encoding="utf-8")
+        with patch.object(vt, "encode_one") as encode:
+            self.assertEqual(vt.run(queue, 28, False, limit=1, queue_path=queue_file), 0)
+        encode.assert_called_once()
+        self.assertEqual(encode.call_args.args[0].name, "b.mp4")
+        saved = json.loads(queue_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["files"][0]["status"], "missing")
+        self.assertIn("Source file not found", saved["files"][0]["reason"])
+
+    def test_missing_original_with_output_keeps_compression_statistics(self):
+        source = self.source()
+        queue = self.queue()
+        row = queue["files"][0]
+        row.update(output_bytes=300, reduction_gb=0.0000003, reduction_percent=50.0)
+        _, dest = vt.paths(queue, row)
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(b"encoded")
+        source.unlink()
+        self.assertEqual(vt.run(queue, 28, False), 0)
+        self.assertEqual(row["status"], "missing")
+        self.assertEqual(row["output_bytes"], 300)
+
+    def test_dry_run_missing_source_keeps_queue_unchanged(self):
+        source = self.source()
+        queue = self.queue()
+        source.unlink()
+        with patch.object(vt, "save_queue") as save:
+            self.assertEqual(vt.run(queue, 28, True), 0)
+        self.assertEqual(queue["files"][0]["status"], "ready")
+        save.assert_not_called()
+
+    def test_statistics_weight_totals_by_bytes_and_show_each_file(self):
+        files = [
+            {
+                "source": "a.mp4",
+                "status": "ready",
+                "bytes": 1_000_000_000,
+                "output_bytes": 500_000_000,
+            },
+            {
+                "source": "b.mp4",
+                "status": "missing",
+                "bytes": 9_000_000_000,
+                "output_bytes": 8_100_000_000,
+            },
+            {"source": "c.mp4", "status": "skip", "bytes": 200},
+        ]
+        output = io.StringIO()
+        with redirect_stdout(output):
+            vt.print_stats(files)
+        report = output.getvalue()
+        self.assertIn("a.mp4", report)
+        self.assertIn("b.mp4", report)
+        self.assertNotIn("c.mp4", report)
+        self.assertIn("14.00%", report)
+        self.assertIn("1.40 GB", report)
+        self.assertIn("2 files", report)
+
+    def test_empty_statistics_do_not_divide_by_zero(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            vt.print_stats([])
+        self.assertIn("0 files", output.getvalue())
+        self.assertIn("0.00%", output.getvalue())
+
+    def test_stats_command_uses_only_json_without_tools_or_mutations(self):
+        queue = {
+            "version": 1,
+            "files": [
+                {
+                    "source": "gone.mp4",
+                    "status": "missing",
+                    "bytes": 1_000_000_000,
+                    "output_bytes": 500_000_000,
+                }
+            ],
+        }
+        queue_file = Path(self.temp.name) / "q.json"
+        original = json.dumps(queue)
+        queue_file.write_text(original, encoding="utf-8")
+        output = io.StringIO()
+        with (
+            patch.object(vt.sys, "argv", ["video_transcode.py", "stats", str(queue_file)]),
+            patch.object(vt.shutil, "which", side_effect=AssertionError("no external tools")),
+            patch.object(vt.subprocess, "run", side_effect=AssertionError("no subprocesses")),
+            patch.object(vt, "paths", side_effect=AssertionError("no media path inspection")),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(vt.main(), 0)
+        self.assertIn("50.00%", output.getvalue())
+        self.assertEqual(queue_file.read_text(encoding="utf-8"), original)
+
+    def test_run_prints_summary_after_interruption(self):
+        self.source()
+        queue = self.queue()
+        output = io.StringIO()
+        with (
+            patch.object(vt, "encode_one", side_effect=KeyboardInterrupt),
+            redirect_stdout(output),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                vt.run(queue, 28, False)
+        self.assertIn("This run", output.getvalue())
+        self.assertIn("Overall queue", output.getvalue())
+
+    def test_run_summary_separates_new_and_previous_compression(self):
+        self.source("a.mp4")
+        self.source("b.mp4")
+        queue = self.queue()
+        queue["files"][0].update(output_bytes=300, reduction_percent=50.0)
+        _, dest = vt.paths(queue, queue["files"][0])
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(b"previous output")
+        output = io.StringIO()
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(vt.run(queue, 28, False), 0)
+        current, overall = output.getvalue().split("This run:")[1].split("Overall queue:")
+        self.assertIn("Total: 1 file", current)
+        self.assertIn("98.83%", current)
+        self.assertIn("Total: 2 files", overall)
+        self.assertIn("74.42%", overall)
+
+    def test_missing_status_save_failure_stops_without_damaging_queue(self):
+        source = self.source()
+        queue = self.queue()
+        source.unlink()
+        queue_file = Path(self.temp.name) / "q.json"
+        original = json.dumps(queue)
+        queue_file.write_text(original, encoding="utf-8")
+        with (
+            patch.object(vt.os, "replace", side_effect=OSError("disk full")),
+            patch.object(vt, "encode_one") as encode,
+        ):
+            self.assertEqual(vt.run(queue, 28, False, queue_path=queue_file), 1)
+        encode.assert_not_called()
+        self.assertEqual(queue_file.read_text(encoding="utf-8"), original)
+
+    def test_invalid_saved_statistics_are_rejected(self):
+        for size in (0, -1, "100"):
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                vt.print_stats(
+                    [{"source": "bad.mp4", "status": "ready", "bytes": size, "output_bytes": 7}]
+                )
+
+    def test_runtime_duration_parser(self):
+        for value, expected in (
+            ("8h", 28800),
+            ("35m", 2100),
+            ("90s", 90),
+            ("1.5h", 5400),
+            ("0.5M", 30),
+        ):
+            self.assertEqual(vt.runtime_seconds(value), expected)
+        for value in ("", "0h", "-1m", "8", "nan", "infh", "1h30m", "1d"):
+            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
+                vt.runtime_seconds(value)
+
+    def test_default_runtime_finishes_file_and_saves_before_stopping(self):
+        self.source("a.mp4")
+        self.source("b.mp4")
+        queue = self.queue()
+        queue_file = Path(self.temp.name) / "q.json"
+        queue_file.write_text(json.dumps(queue), encoding="utf-8")
+        clock = [0.0]
+
+        def finish_current(*args, **kwargs):
+            self.assertIsNone(kwargs["deadline"])
+            clock[0] = 11.0
+            return {"output_bytes": 7, "reduction_gb": 0.000000593, "reduction_percent": 98.83}
+
+        with (
+            patch.object(vt.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(vt, "encode_one", side_effect=finish_current) as encode,
+        ):
+            self.assertEqual(vt.run(queue, 28, False, max_runtime=10, queue_path=queue_file), 0)
+        encode.assert_called_once()
+        self.assertIn("output_bytes", json.loads(queue_file.read_text())["files"][0])
+        self.assertNotIn("output_bytes", queue["files"][1])
+
+    def test_runtime_exhausted_before_file_does_not_encode(self):
+        self.source()
+        queue = self.queue()
+        with (
+            patch.object(vt.time, "monotonic", side_effect=[0, 2]),
+            patch.object(vt, "encode_one") as encode,
+        ):
+            self.assertEqual(vt.run(queue, 28, False, max_runtime=1), 0)
+        encode.assert_not_called()
+
+    def test_runtime_exhausted_during_path_check_does_not_start_file(self):
+        self.source()
+        queue = self.queue()
+        clock = [0.0]
+        original_paths = vt.paths
+
+        def slow_paths(queue, row, check_source=True):
+            result = original_paths(queue, row, check_source=check_source)
+            if check_source:
+                clock[0] = 11.0
+            return result
+
+        with (
+            patch.object(vt.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(vt, "paths", side_effect=slow_paths),
+            patch.object(vt, "encode_one") as encode,
+        ):
+            self.assertEqual(vt.run(queue, 28, False, max_runtime=10), 0)
+        encode.assert_not_called()
+
+    def test_stop_current_timeout_preserves_source_and_ready_status(self):
+        source = self.source()
+        queue = self.queue()
+        with (
+            patch.object(vt.time, "monotonic", return_value=0),
+            patch.object(
+                vt.subprocess, "run", side_effect=subprocess.TimeoutExpired("ffmpeg", 10)
+            ) as cmd,
+        ):
+            self.assertEqual(vt.run(queue, 28, False, max_runtime=10, stop_current=True), 124)
+        self.assertEqual(cmd.call_args.kwargs["timeout"], 10)
+        self.assertTrue(source.exists())
+        self.assertEqual(queue["files"][0]["status"], "ready")
+        self.assertFalse(list(self.output.rglob("*.mkv")))
+        self.assertFalse(list(self.output.rglob(".transcode-*")))
+
+    def test_stop_current_during_full_decode_keeps_original(self):
+        source = self.source()
+        queue = self.queue()
+
+        def timeout_decode(cmd, **kwargs):
+            if cmd[-1] == "-":
+                raise subprocess.TimeoutExpired(cmd, 10)
+            fake_ffmpeg(cmd, **kwargs)
+
+        with (
+            patch.object(vt.time, "monotonic", return_value=0),
+            patch.object(vt.subprocess, "run", side_effect=timeout_decode),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+        ):
+            self.assertEqual(
+                vt.run(queue, 28, False, delete_original=True, max_runtime=10, stop_current=True),
+                124,
+            )
+        self.assertTrue(source.exists())
+        self.assertFalse(list(self.output.rglob("*.mkv")))
+
+    def test_probe_timeout_respects_remaining_runtime(self):
+        result = subprocess.CompletedProcess("ffprobe", 0, json.dumps(metadata()), "")
+        with (
+            patch.object(vt.time, "monotonic", return_value=5),
+            patch.object(vt.subprocess, "run", return_value=result) as cmd,
+        ):
+            vt.probe(Path("source.mp4"), deadline=10)
+        self.assertEqual(cmd.call_args.kwargs["timeout"], 5)
+
+    def test_cli_forwards_runtime_and_stop_current(self):
+        self.source()
+        queue_file = Path(self.temp.name) / "q.json"
+        queue_file.write_text(json.dumps(self.queue()), encoding="utf-8")
+        with (
+            patch.object(
+                vt.sys,
+                "argv",
+                [
+                    "video_transcode.py",
+                    "run",
+                    str(queue_file),
+                    "--dry-run",
+                    "--max-runtime",
+                    "35m",
+                    "--stop-current",
+                ],
+            ),
+            patch.object(vt.shutil, "which", return_value="ffprobe"),
+            patch.object(vt, "run", return_value=0) as run,
+        ):
+            self.assertEqual(vt.main(), 0)
+        self.assertEqual(run.call_args.kwargs["max_runtime"], 2100)
+        self.assertTrue(run.call_args.kwargs["stop_current"])
+
+    def test_stop_current_requires_max_runtime(self):
+        with patch.object(
+            vt.sys, "argv", ["video_transcode.py", "run", "q.json", "--stop-current"]
+        ):
+            with self.assertRaises(SystemExit) as error:
+                vt.main()
+        self.assertEqual(error.exception.code, 2)
+
+    def test_statistics_hide_skips_and_unprocessed_but_count_them(self):
+        files = [
+            {
+                "source": "shown.mp4",
+                "status": "missing",
+                "bytes": 1_000_000_000,
+                "output_bytes": 500_000_000,
+            },
+            {
+                "source": "hidden-skip.mp4",
+                "status": "skip",
+                "bytes": 1_000_000_000,
+                "output_bytes": 500_000_000,
+            },
+            {"source": "hidden-ready.mp4", "status": "ready", "bytes": 600},
+            {"source": "hidden-no-saving.mp4", "status": "skip", "bytes": 600},
+        ]
+        output = io.StringIO()
+        with redirect_stdout(output):
+            vt.print_stats(files)
+        report = output.getvalue()
+        self.assertIn("shown.mp4", report)
+        self.assertNotIn("hidden-", report)
+        self.assertIn("Total: 2 files", report)
+        self.assertIn("Skipped: 2", report)
+        self.assertIn("Without stats: 2", report)
+        self.assertIn("\n\nTotal:", report)
+        self.assertNotIn("Statuses:", report)
+
+    def test_statistics_shorten_basename_and_preserve_extension(self):
+        name = "a" * 70 + "-ending.mp4"
+        files = [
+            {
+                "source": "deep\\folder\\" + name,
+                "status": "ready",
+                "bytes": 1_000_000_000,
+                "output_bytes": 500_000_000,
+            }
+        ]
+        output = io.StringIO()
+        with redirect_stdout(output):
+            vt.print_stats(files)
+        report = output.getvalue()
+        self.assertNotIn("deep", report)
+        self.assertNotIn(name, report)
+        self.assertIn("...", report)
+        self.assertIn("ending.mp4", report)
+        self.assertTrue(all(len(line) <= 80 for line in report.splitlines()))
+
+    def test_statistics_small_sizes_use_readable_units(self):
+        files = [
+            {"source": "small.mp4", "status": "ready", "bytes": 1_000_000, "output_bytes": 500_000}
+        ]
+        output = io.StringIO()
+        with redirect_stdout(output):
+            vt.print_stats(files)
+        self.assertIn("1.00 MB", output.getvalue())
+        self.assertIn("500.00 KB", output.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
