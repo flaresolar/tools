@@ -4,6 +4,7 @@
 #        python video_transcode.py run --help
 #        python video_transcode.py run queue.json --dry-run
 #        python video_transcode.py run queue.json --quality 28
+#        python video_transcode.py run queue.json --quality 32  # retry no-saving skips at 28
 #        python video_transcode.py run queue.json --limit 5
 #        python video_transcode.py run queue.json --delete-original
 #        python video_transcode.py run queue.json --max-runtime 8h
@@ -54,6 +55,7 @@ EXTENSIONS = {
     ".3gp",
 }
 ENCODERS = {"av1": "av1_nvenc", "hevc": "hevc_nvenc"}
+NO_SIZE_SAVING_PREFIX = "No size saving at quality "
 
 
 class RuntimeLimitExceeded(Exception):
@@ -508,6 +510,16 @@ def run(
         print_stats(queue.get("files", []), label="Overall queue")
 
 
+def is_encode_candidate(row, quality):
+    if row["status"] == "ready":
+        return True
+    reason = row.get("reason")
+    if row["status"] != "skip" or not isinstance(reason, str):
+        return False
+    match = re.fullmatch(rf"{NO_SIZE_SAVING_PREFIX}([1-9][0-9]?)", reason)
+    return match is not None and int(match[1]) < quality
+
+
 def process_queue(
     queue,
     quality,
@@ -545,7 +557,7 @@ def process_queue(
             break
         if limit is not None and attempted >= limit:
             break
-        if row["status"] != "ready" or row["source"] in missing:
+        if row["source"] in missing or not is_encode_candidate(row, quality):
             continue
         try:
             source, dest = paths(queue, row, check_source=False)
@@ -576,8 +588,11 @@ def process_queue(
                     deadline=deadline if stop_current else None,
                 )
                 if result == "no_size_saving":
-                    row.update(status="skip", reason=f"No size saving at quality {quality}")
+                    row.update(status="skip", reason=f"{NO_SIZE_SAVING_PREFIX}{quality}")
                 elif isinstance(result, dict):
+                    if row["status"] == "skip":
+                        row["status"] = "ready"
+                        row.pop("reason")
                     row.update(result)
                     completed.append(row.copy())
                 else:
@@ -629,7 +644,7 @@ def main():
     scan_parser.add_argument("output", type=Path)
     scan_parser.add_argument("--queue", type=Path, default=Path("queue.json"))
     scan_parser.add_argument("--codec", choices=ENCODERS, default="av1")
-    run_parser = sub.add_parser("run", help="encode entries marked ready; NVIDIA GPU required")
+    run_parser = sub.add_parser("run", help="encode eligible queue entries; NVIDIA GPU required")
     run_parser.add_argument("queue", type=Path)
     run_parser.add_argument("--dry-run", action="store_true")
     run_parser.add_argument(
@@ -657,7 +672,8 @@ def main():
         help=(
             "NVENC constant quality (CQ) target (default: %(default)s). "
             "0 lets the encoder choose automatically. For 1-51, lower values preserve more "
-            "detail and usually produce larger files. Try 24 for more detail or 32 for smaller files."
+            "detail and usually produce larger files. Try 24 for more detail or 32 for smaller "
+            "files. A higher explicit CQ retries entries skipped for no size saving at a lower CQ."
         ),
     )
     run_parser.add_argument(

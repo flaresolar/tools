@@ -478,6 +478,91 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(encode.call_count, 1)
         self.assertEqual(encode.call_args.args[0].name, "b.mp4")
 
+    def test_higher_quality_retries_saved_no_saving_and_records_success(self):
+        source = self.source()
+        queue = self.queue()
+        queue_file = Path(self.temp.name) / "queue.json"
+        with patch.object(vt, "encode_one", return_value="no_size_saving"):
+            self.assertEqual(vt.run(queue, 28, False, queue_path=queue_file), 0)
+        saved = json.loads(queue_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["files"][0]["reason"], "No size saving at quality 28")
+
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg) as ffmpeg,
+            patch.object(vt, "probe", return_value=metadata("av1")),
+        ):
+            self.assertEqual(vt.run(saved, 32, False, queue_path=queue_file), 0)
+        ffmpeg.assert_called_once()
+        cmd = ffmpeg.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("-cq:v:0") + 1], "32")
+        row = json.loads(queue_file.read_text(encoding="utf-8"))["files"][0]
+        _, dest = vt.paths(saved, row)
+        self.assertEqual(dest.read_bytes(), b"encoded")
+        self.assertTrue(source.exists())
+        self.assertEqual(row["status"], "ready")
+        self.assertNotIn("reason", row)
+        self.assertEqual(row["output_bytes"], 7)
+
+    def test_dry_run_previews_only_eligible_retries_without_writing(self):
+        reasons = {
+            "auto.mp4": "No size saving at quality 0",
+            "codec-skip.mp4": "already HEVC/AV1; savings from another lossy encode are uncertain",
+            "equal.mp4": "No size saving at quality 32",
+            "existing.mp4": "No size saving at quality 28",
+            "higher.mp4": "No size saving at quality 36",
+            "manual.mp4": None,
+            "retry.mp4": "No size saving at quality 28",
+        }
+        for name in reasons:
+            self.source(name)
+        queue = self.queue()
+        for row in queue["files"]:
+            row["status"] = "skip"
+            reason = reasons[row["source"]]
+            if reason is not None:
+                row["reason"] = reason
+            if row["source"] == "existing.mp4":
+                _, dest = vt.paths(queue, row)
+                dest.parent.mkdir()
+                dest.write_bytes(b"existing")
+        queue_file = Path(self.temp.name) / "queue.json"
+        original = json.dumps(queue)
+        queue_file.write_text(original, encoding="utf-8")
+        with (
+            patch.object(vt, "command", wraps=vt.command) as command,
+            patch.object(vt, "encode_one") as encode,
+        ):
+            self.assertEqual(vt.run(queue, 0, True, queue_path=queue_file), 0)
+            command.assert_not_called()
+            self.assertEqual(vt.run(queue, 32, True, limit=1, queue_path=queue_file), 0)
+        command.assert_called_once()
+        self.assertEqual(command.call_args.args[0].name, "retry.mp4")
+        encode.assert_not_called()
+        self.assertEqual(json.dumps(queue), original)
+        self.assertEqual(queue_file.read_text(encoding="utf-8"), original)
+        self.assertFalse((self.output / "_logs").exists())
+
+    def test_unsuccessful_retry_saves_only_confirmed_no_saving_quality(self):
+        self.source()
+        queue = self.queue()
+        row = queue["files"][0]
+        row.update(status="skip", reason="No size saving at quality 28")
+        queue_file = Path(self.temp.name) / "queue.json"
+        original = json.dumps(queue)
+        queue_file.write_text(original, encoding="utf-8")
+
+        with patch.object(vt, "encode_one", side_effect=ValueError("encode failed")):
+            self.assertEqual(vt.run(queue, 32, False, queue_path=queue_file), 1)
+        self.assertEqual(json.dumps(queue), original)
+        self.assertEqual(queue_file.read_text(encoding="utf-8"), original)
+
+        with patch.object(vt, "encode_one", return_value="no_size_saving") as encode:
+            self.assertEqual(vt.run(queue, 32, False, queue_path=queue_file), 0)
+            saved = json.loads(queue_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["files"][0]["reason"], "No size saving at quality 32")
+            self.assertEqual(vt.run(saved, 32, False, queue_path=queue_file), 0)
+        encode.assert_called_once()
+
     def test_dry_run_does_not_modify_queue_file(self):
         self.source()
         queue = self.queue()

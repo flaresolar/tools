@@ -77,11 +77,25 @@ python3 video_transcode.py run queue.json --limit 5
 
 On Windows use `py -3` instead of `python3`. The limit counts encoding attempts
 in queue order, including failures and outputs discarded for no size saving.
-Entries marked `skip`/`missing`/`error` and existing outputs do not count. Dry runs preview
-the same selection. Omit `--limit` to process all remaining entries. No-size-saving
-results are marked `skip` with a reason and saved immediately to the queue, so
-reruns skip them. Failed encodes remain `ready` for retry; completed outputs are
-skipped based on their existence. Dry runs never modify the queue.
+Ineligible entries and existing outputs do not count. Dry runs preview the same
+selection without modifying the queue. Omit `--limit` to process all eligible entries.
+
+When a transcode produces no size saving, the script discards the output and saves
+a `skip` reason with the CQ used. Rerun the same queue with a higher explicit CQ
+to retry those entries automatically. After an initial run at 28, these commands
+preview and then retry at 32.
+
+```bash
+python3 video_transcode.py run queue.json --quality 32 --dry-run
+python3 video_transcode.py run queue.json --quality 32
+```
+
+The script skips manual exclusions and existing outputs. If a retry also produces no
+saving, the new CQ is saved. If the encode fails, the entry stays eligible under
+the same conditions as before the attempt. To force a no-saving retry at the same
+or a lower CQ, or when either setting is automatic (`0`), change its status to
+`ready` before running. To keep a previously no-saving entry manually skipped,
+replace its saved reason with your own.
 
 Limit the processing time with `--max-runtime`:
 
@@ -179,8 +193,6 @@ not a live audit of existing output files.
 Queue updates use an atomic replacement to avoid partial JSON on interruption.
 If saving fails, the batch reports an error and stops, preserving the previous
 queue file. Do not edit the queue or run another batch against it while processing.
-To retry a no-saving entry with a different quality, change its status back to
-`ready` before running. Previously recorded manual skips are preserved.
 
 To permanently delete each original after successful transcoding, opt in with:
 
