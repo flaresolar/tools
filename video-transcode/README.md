@@ -204,10 +204,15 @@ not delete originals merely because an output already exists. Source folders
 must remain in place to resume the queue.
 
 For HEVC, add `--codec hevc` to the **scan** command. Choose a new output folder
-or queue name for experiments. Quality is CQ: lower values improve quality and
-increase file size; higher values reduce file size. Start at 28, inspect a few
-outputs, and adjust. Values are not directly comparable between codecs. GPU
-encoding prioritizes speed and may compress less efficiently than slow CPU encoding.
+or queue name for experiments. GPU encoding prioritizes speed and may compress
+less efficiently than slow CPU encoding.
+
+`--quality` sets the NVENC constant quality (CQ) target and accepts integers from
+0 to 51 for both AV1 and HEVC. The script defaults to 28. Use 0 to let the encoder
+choose automatically. From 1 to 51, lower values preserve more detail and usually
+produce larger files. Try 24 for more detail or 32 for smaller files, then inspect
+a few outputs. The same CQ value can give different results in AV1 and HEVC.
+Run `python3 video_transcode.py run --help` to see the options.
 
 ## Behavior, safety, and limits
 

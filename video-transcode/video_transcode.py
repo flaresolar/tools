@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Purpose: recursively queue videos, then transcode selected entries using NVIDIA NVENC.
 # Usage: python video_transcode.py scan INPUT OUTPUT --queue queue.json
+#        python video_transcode.py run --help
 #        python video_transcode.py run queue.json --dry-run
 #        python video_transcode.py run queue.json --quality 28
 #        python video_transcode.py run queue.json --limit 5
@@ -647,7 +648,18 @@ def main():
         action="store_true",
         help="permanently delete source after a smaller output is validated and saved",
     )
-    run_parser.add_argument("--quality", type=int, default=28, choices=range(0, 52), metavar="0-51")
+    run_parser.add_argument(
+        "--quality",
+        type=int,
+        default=28,
+        choices=range(0, 52),
+        metavar="0-51",
+        help=(
+            "NVENC constant quality (CQ) target (default: %(default)s). "
+            "0 lets the encoder choose automatically. For 1-51, lower values preserve more "
+            "detail and usually produce larger files. Try 24 for more detail or 32 for smaller files."
+        ),
+    )
     run_parser.add_argument(
         "--limit",
         type=positive_int,
