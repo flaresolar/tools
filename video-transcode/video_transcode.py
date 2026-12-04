@@ -14,7 +14,8 @@
 # Inputs/outputs: folder paths -> editable JSON queue -> MKV videos and _logs/ logs.
 # Side effects: writes outputs, temporary files and logs. Empty destination folders
 # created for an attempt are cleaned up, and old logs are moved under OUTPUT/_logs/.
-# Saves reduction statistics and no-size-saving/missing statuses in the queue.
+# Rescans update matching queues and keep history for unchanged or missing sources.
+# Runs save reduction statistics and no-size-saving/missing statuses in the queue.
 # --delete-original deletes sources after a smaller validated
 # output is saved; default keeps sources. Existing outputs are never replaced.
 # No required environment variables.
@@ -36,6 +37,7 @@ import time
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
+from stat import S_ISREG
 
 EXTENSIONS = {
     ".mp4",
@@ -56,6 +58,7 @@ EXTENSIONS = {
 }
 ENCODERS = {"av1": "av1_nvenc", "hevc": "hevc_nvenc"}
 NO_SIZE_SAVING_PREFIX = "No size saving at quality "
+MISSING_SOURCE_REASON = "Source file not found"
 
 
 class RuntimeLimitExceeded(Exception):
@@ -129,13 +132,38 @@ def walk_error(error):
     raise error
 
 
-def scan(root, output, codec):
+def scan(root, output, codec, *, existing=None):
     root, output = root.resolve(), output.resolve()
     if not root.is_dir():
         raise ValueError(f"Input is not a directory: {root}")
     if root == output:
         raise ValueError("Output must be a different folder from input")
     queue = {"version": 1, "input": str(root), "output": str(output), "codec": codec, "files": []}
+    files = {}
+    if existing is not None:
+        if existing.get("version") != queue["version"]:
+            raise ValueError("Unsupported queue version")
+        if any(existing.get(key) != queue[key] for key in ("input", "output", "codec")):
+            raise ValueError("Use the same input, output, and codec or choose a new --queue path")
+        if not isinstance(existing.get("files"), list):
+            raise ValueError("Invalid queue: expected a files list")
+        for row in existing["files"]:
+            name = row.get("source") if isinstance(row, dict) else None
+            relative = Path(name) if isinstance(name, str) else None
+            if (
+                relative is None
+                or not relative.parts
+                or relative.anchor
+                or ".." in relative.parts
+                or name in files
+                or row.get("status") not in ("ready", "skip", "missing", "error")
+            ):
+                raise ValueError(
+                    "Invalid queue entry: expected a unique relative source and status"
+                )
+            files[name] = row
+
+    unseen = set(files)
     # Prune the output subtree and symlinks so reruns never queue generated videos.
     for folder, dirs, names in os.walk(root, onerror=walk_error):
         base = Path(folder)
@@ -146,10 +174,21 @@ def scan(root, output, codec):
             source = base / name
             if source.is_symlink() or source.suffix.lower() not in EXTENSIONS:
                 continue
-            print(f"Inspecting {source.relative_to(root)}", file=sys.stderr)
-            row = {"source": source.relative_to(root).as_posix(), "status": "error"}
+            relative = source.relative_to(root).as_posix()
+            unseen.discard(relative)
+            previous = files.get(relative)
+            row = {"source": relative, "status": "error"}
             try:
                 stat = source.stat()
+                if previous and (previous.get("bytes"), previous.get("mtime_ns")) == (
+                    stat.st_size,
+                    stat.st_mtime_ns,
+                ):
+                    if previous["status"] in ("ready", "skip"):
+                        continue
+                    row = {**previous, **row}
+                    row.pop("reason", None)
+                print(f"Inspecting {relative}", file=sys.stderr)
                 info = probe(source)
                 reason = skip_reason(info)
                 row.update(
@@ -170,8 +209,10 @@ def scan(root, output, codec):
                     row.update(status="ready", duration=duration(info))
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 row["reason"] = str(error)
-            queue["files"].append(row)
-    return queue
+            files[relative] = row
+    for relative in unseen:
+        files[relative] = {**files[relative], "status": "missing", "reason": MISSING_SOURCE_REASON}
+    return {**(existing or queue), "files": list(files.values())}
 
 
 def paths(queue, row, check_source=True):
@@ -380,7 +421,17 @@ def encode_one(
                 raise
 
 
-def save_queue(path, queue):
+def queue_file_state(path):
+    try:
+        stat = path.lstat()
+    except FileNotFoundError:
+        return ()
+    if not S_ISREG(stat.st_mode):
+        raise ValueError(f"Queue path must be a regular file: {path}")
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def save_queue(path, queue, *, expected_state=None):
     temp_path = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -396,10 +447,25 @@ def save_queue(path, queue):
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
+        if expected_state is not None and queue_file_state(path) != expected_state:
+            raise ValueError(f"Queue changed during scan: {path}. Run scan again.")
         os.replace(temp_path, path)
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
+
+
+def scan_to_queue(path, root, output, codec):
+    state = queue_file_state(path)
+    existing = None
+    if state:
+        with path.open(encoding="utf-8") as handle:
+            existing = json.load(handle)
+        if not isinstance(existing, dict):
+            raise ValueError(f"Invalid queue: expected a JSON object in {path}")
+    queue = scan(root, output, codec, existing=existing)
+    save_queue(path, queue, expected_state=state)
+    return queue
 
 
 def format_size(size):
@@ -467,7 +533,7 @@ def mark_missing_sources(queue, dry_run, queue_path, deadline=None):
                 missing.add(row["source"])
                 print(f"Missing, skipped: {source}", flush=True)
                 if not dry_run and row["status"] != "missing":
-                    row.update(status="missing", reason="Source file not found")
+                    row.update(status="missing", reason=MISSING_SOURCE_REASON)
                     changed = True
     finally:
         if changed and queue_path is not None:
@@ -639,7 +705,9 @@ def main():
         description=__doc__ or "Scan and GPU-transcode videos; originals are kept by default."
     )
     sub = parser.add_subparsers(dest="action", required=True)
-    scan_parser = sub.add_parser("scan", help="recursively inspect videos and write a JSON queue")
+    scan_parser = sub.add_parser(
+        "scan", help="recursively inspect videos and create or update a JSON queue"
+    )
     scan_parser.add_argument("input", type=Path)
     scan_parser.add_argument("output", type=Path)
     scan_parser.add_argument("--queue", type=Path, default=Path("queue.json"))
@@ -704,10 +772,7 @@ def main():
             if not shutil.which(tool):
                 raise ValueError(f"{tool} is missing from PATH; see README.md for installation")
         if args.action == "scan":
-            queue = scan(args.input, args.output, args.codec)
-            with args.queue.open("x", encoding="utf-8") as handle:
-                json.dump(queue, handle, indent=2, ensure_ascii=False)
-                handle.write("\n")
+            queue = scan_to_queue(args.queue, args.input, args.output, args.codec)
             print(f"Queue: {args.queue}; {dict(Counter(r['status'] for r in queue['files']))}")
             return int(any(r["status"] == "error" for r in queue["files"]))
         with args.queue.open(encoding="utf-8") as handle:

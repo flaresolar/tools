@@ -63,10 +63,23 @@ python3 video_transcode.py run queue.json --quality 28
 
 The queue includes relative source paths, original codec, byte size, modification
 time, duration for candidates, and `ready`, `skip`, `missing`, or `error` status with reasons.
-Open it in a text editor and change unwanted entries from `ready` to `skip` or
-remove their entries. Keep other fields unchanged. A queue contains absolute root
-paths and must be regenerated when switching machines or operating systems.
-The scan refuses to replace an existing queue; use a new queue filename to rescan.
+Open it in a text editor and change unwanted entries from `ready` to `skip`.
+Removing an entry excludes it from the next run, and a rescan can add it again.
+
+Rerun `scan` with the same input folder, output folder, and codec to update an
+existing queue. Without `--queue`, `scan` uses `queue.json` in the current
+directory. The scan keeps the order and saved state of unchanged entries,
+including manual skips, no-saving decisions, and compression statistics. It
+appends new videos, rechecks previous probe failures, and refreshes changed
+videos based on file size and modification time. Changed videos get fresh queue
+entries. Absent sources are marked `missing` and retain their compression
+statistics. Returning sources are checked again.
+
+`scan` saves the queue atomically. If it detects a change to the queue during the
+scan, rerun the command. Use one writer per queue at a time. Use a new `--queue`
+filename for different folders or codec, or for a fresh scan with no saved state.
+Queues contain absolute paths and must be regenerated when switching machines
+or operating systems.
 
 To test five files first:
 
@@ -138,7 +151,7 @@ before encoding starts. Missing sources are skipped without making the run fail
 or consuming `--limit`. This includes originals removed by `--delete-original`;
 their saved compression data and existing outputs are retained. Other access
 errors are reported as errors, not treated as missing files. If a source returns,
-set its status back to `ready` to retry it. Dry runs report missing files without
+run `scan` again to refresh its entry. Dry runs report missing files without
 changing their saved status.
 
 After each successful transcode, the queue entry also records `output_bytes`,
@@ -215,8 +228,8 @@ is kept. Reruns skip existing outputs even when the original was deleted, and do
 not delete originals merely because an output already exists. Source folders
 must remain in place to resume the queue.
 
-For HEVC, add `--codec hevc` to the **scan** command. Choose a new output folder
-or queue name for experiments. GPU encoding prioritizes speed and may compress
+For HEVC, add `--codec hevc` to the **scan** command. Use a new queue name when
+switching codecs. GPU encoding prioritizes speed and may compress
 less efficiently than slow CPU encoding.
 
 `--quality` sets the NVENC constant quality (CQ) target and accepts integers from

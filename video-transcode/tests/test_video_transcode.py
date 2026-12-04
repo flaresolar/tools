@@ -6,7 +6,7 @@ import json
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -43,6 +43,14 @@ class WorkflowTests(unittest.TestCase):
         with patch.object(vt, "probe", return_value=metadata()):
             return vt.scan(self.root, self.output, "av1")
 
+    def scan_cli(self, queue_path, *options):
+        argv = ["video_transcode.py", "scan", str(self.root), str(self.output)]
+        with (
+            patch.object(vt.sys, "argv", [*argv, "--queue", str(queue_path), *options]),
+            patch.object(vt.shutil, "which", return_value="ffprobe"),
+        ):
+            return vt.main()
+
     def test_recursive_scan_excludes_outputs_and_handles_spaces(self):
         self.source("nested/a ü.MP4")
         self.source("converted/previous.mp4")
@@ -51,6 +59,113 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual([r["source"] for r in queue["files"]], ["nested/a ü.MP4"])
         self.assertEqual(queue["files"][0]["status"], "ready")
         self.assertNotIn("reduction_gb", queue["files"][0])
+
+    def test_scan_updates_existing_queue_and_keeps_history(self):
+        changed = self.source("changed.mp4")
+        missing = self.source("missing.mp4")
+        self.source("manual.mp4")
+        self.source("no-saving.mp4")
+        self.source("encoded.mp4")
+        self.source("retry.mp4")
+        queue_path = Path(self.temp.name) / "queue.json"
+        with patch.object(vt, "probe", return_value=metadata()):
+            self.assertEqual(self.scan_cli(queue_path), 0)
+        queue = json.loads(queue_path.read_text(encoding="utf-8"))
+        originals = {row["source"]: row for row in queue["files"]}
+        originals["manual.mp4"].update(status="skip", reason="manual exclusion")
+        originals["no-saving.mp4"].update(status="skip", reason="No size saving at quality 28")
+        for name in ("changed.mp4", "encoded.mp4", "missing.mp4"):
+            originals[name].update(output_bytes=100, reduction_percent=83.33)
+        originals["retry.mp4"].update(status="error", reason="old probe error")
+        queue["files"].reverse()
+        queue_path.write_text(json.dumps(queue), encoding="utf-8")
+
+        changed.write_bytes(b"replacement")
+        held = missing.rename(self.root / "held")
+        new = self.source("a-new.mp4")
+        with patch.object(vt, "probe", return_value=metadata()) as probe:
+            self.assertEqual(self.scan_cli(queue_path), 0)
+        self.assertEqual(
+            [c.args[0] for c in probe.call_args_list],
+            [new.resolve(), changed.resolve(), (self.root / "retry.mp4").resolve()],
+        )
+
+        rows = json.loads(queue_path.read_text(encoding="utf-8"))["files"]
+        self.assertEqual([row["source"] for row in rows], [*reversed(originals), "a-new.mp4"])
+        updated = {row["source"]: row for row in rows}
+        for name in ("manual.mp4", "no-saving.mp4", "encoded.mp4"):
+            self.assertEqual(updated[name], originals[name])
+        self.assertEqual(updated["missing.mp4"]["status"], "missing")
+        self.assertEqual(updated["missing.mp4"]["output_bytes"], 100)
+        self.assertEqual(updated["changed.mp4"]["bytes"], len(b"replacement"))
+        self.assertNotIn("output_bytes", updated["changed.mp4"])
+        self.assertEqual(updated["retry.mp4"]["status"], "ready")
+        self.assertNotIn("reason", updated["retry.mp4"])
+        self.assertEqual(updated["a-new.mp4"]["status"], "ready")
+
+        held.rename(missing)
+        with patch.object(vt, "probe", return_value=metadata()) as probe:
+            self.assertEqual(self.scan_cli(queue_path), 0)
+        probe.assert_called_once_with(missing.resolve())
+        restored = next(
+            row
+            for row in json.loads(queue_path.read_text(encoding="utf-8"))["files"]
+            if row["source"] == "missing.mp4"
+        )
+        self.assertEqual(restored, originals["missing.mp4"])
+
+    def test_scan_rejects_incompatible_or_invalid_queue(self):
+        self.source()
+        queue = self.queue()
+        queue_path = Path(self.temp.name) / "queue.json"
+        for content, options, message in (
+            (json.dumps(queue), ["--codec", "hevc"], "same input, output, and codec"),
+            (json.dumps({**queue, "version": 2}), [], "Unsupported queue version"),
+            (json.dumps({**queue, "files": [None]}), [], "Invalid queue entry"),
+            ("{", [], "Error:"),
+        ):
+            with self.subTest(content=content, options=options):
+                queue_path.write_text(content, encoding="utf-8")
+                stderr = io.StringIO()
+                with patch.object(vt, "probe") as probe, redirect_stderr(stderr):
+                    self.assertEqual(self.scan_cli(queue_path, *options), 1)
+                probe.assert_not_called()
+                self.assertIn(message, stderr.getvalue())
+                self.assertEqual(queue_path.read_text(encoding="utf-8"), content)
+
+    def test_scan_does_not_overwrite_queue_changed_during_probe(self):
+        queue_path = Path(self.temp.name) / "queue.json"
+        self.source("unchanged.mp4")
+        queue = self.queue()
+        queue_path.write_text(json.dumps(queue), encoding="utf-8")
+        self.source("new.mp4")
+
+        def edit_queue(source):
+            queue["files"][0].update(status="skip", reason="edited during scan")
+            vt.save_queue(queue_path, queue)
+            return metadata()
+
+        stderr = io.StringIO()
+        with patch.object(vt, "probe", side_effect=edit_queue), redirect_stderr(stderr):
+            self.assertEqual(self.scan_cli(queue_path), 1)
+        self.assertIn("Queue changed during scan", stderr.getvalue())
+        self.assertEqual(json.loads(queue_path.read_text(encoding="utf-8")), queue)
+
+    def test_scan_save_failure_preserves_existing_queue(self):
+        self.source()
+        queue_path = Path(self.temp.name) / "queue.json"
+        original = json.dumps(self.queue())
+        queue_path.write_text(original, encoding="utf-8")
+        stderr = io.StringIO()
+        with (
+            patch.object(vt.os, "replace", side_effect=OSError("disk full")),
+            patch.object(vt, "probe", return_value=metadata()),
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(self.scan_cli(queue_path), 1)
+        self.assertIn("disk full", stderr.getvalue())
+        self.assertEqual(queue_path.read_text(encoding="utf-8"), original)
+        self.assertFalse(list(queue_path.parent.glob("*.tmp")))
 
     def test_efficient_codecs_hdr_and_multiple_video_are_skipped(self):
         for info in (
