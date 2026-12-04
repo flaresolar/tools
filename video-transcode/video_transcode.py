@@ -10,15 +10,17 @@
 #        python video_transcode.py stats queue.json
 # Requires: Python 3.10+; encoding needs ffmpeg/ffprobe and NVIDIA NVENC GPU/driver.
 # Inputs/outputs: folder paths -> editable JSON queue -> MKV videos and _logs/ logs.
-# Side effects: writes outputs, temporary files and logs; saves reduction statistics
-# and no-size-saving/missing statuses in the queue; relocates old logs referenced by the queue
-# under OUTPUT/_logs/. --delete-original deletes sources after a smaller validated
+# Side effects: writes outputs, temporary files and logs. Empty destination folders
+# created for an attempt are cleaned up, and old logs are moved under OUTPUT/_logs/.
+# Saves reduction statistics and no-size-saving/missing statuses in the queue.
+# --delete-original deletes sources after a smaller validated
 # output is saved; default keeps sources. Existing outputs are never replaced.
 # No required environment variables.
 # Limits: NVIDIA only; skips HEVC/AV1, HDR, and files with multiple video streams.
 # GPU speed does not guarantee size savings. See README.md for installation and safety.
 
 import argparse
+import errno
 import json
 import math
 import os
@@ -30,6 +32,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 
 EXTENSIONS = {
@@ -263,6 +266,37 @@ def relocate_logs(queue, deadline=None):
             print(f"Moved log: {old} -> {log}")
 
 
+@contextmanager
+def output_directory(path):
+    missing = []
+    for directory in (path, *path.parents):
+        if directory.exists():
+            break
+        missing.append(directory)
+
+    created = []
+    try:
+        for directory in reversed(missing):
+            try:
+                directory.mkdir()
+            except FileExistsError:
+                if not directory.is_dir():
+                    raise
+            else:
+                created.append(directory)
+        yield
+    finally:
+        for directory in reversed(created):
+            try:
+                directory.rmdir()
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                    print(f"Could not remove output folder {directory}: {error}", file=sys.stderr)
+                break
+
+
 def encode_one(
     source,
     dest,
@@ -274,12 +308,11 @@ def encode_one(
     deadline=None,
 ):
     before = source.stat()
-    dest.parent.mkdir(parents=True, exist_ok=True)
     log = (
         log_path if log_path is not None else dest.parent / "_logs" / dest.with_suffix(".log").name
     )
     log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("a", encoding="utf-8") as handle:
+    with log.open("a", encoding="utf-8") as handle, output_directory(dest.parent):
         with tempfile.TemporaryDirectory(prefix=".transcode-", dir=dest.parent) as folder:
             temp = Path(folder) / "video.mkv"
             cmd = command(source, temp, codec, quality)

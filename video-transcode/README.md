@@ -216,8 +216,10 @@ encoding prioritizes speed and may compress less efficiently than slow CPU encod
   avoid collisions between similarly named inputs.
 - Input files are never overwritten; they are deleted only with `--delete-original`.
   Existing outputs are skipped,
-  without being revalidated; rerunning resumes remaining files. Only this tool's
-  temporary files are deleted. Force termination or power loss may leave
+  without being revalidated; rerunning resumes remaining files. If an encode fails or
+  produces an equal-size or larger file, newly created destination folders are removed
+  if empty. Pre-existing folders and diagnostics in `OUTPUT/_logs` are kept.
+  Force termination or power loss may leave
   `.transcode-*` directories to remove manually.
 - Audio, subtitles, attachments, chapters, and ordinary container metadata are
   copied where Matroska supports them. Unsupported streams, such as MP4 `mov_text`

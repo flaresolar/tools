@@ -102,7 +102,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
     def test_failed_encode_does_not_publish_or_remove_original(self):
-        source = self.source()
+        source = self.source("nested/deep/movie name.mp4")
         queue = self.queue()
         with patch.object(
             vt.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "ffmpeg")
@@ -111,9 +111,33 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(source.read_bytes(), b"source" * 100)
         self.assertFalse(list(self.output.rglob("*.mkv")))
         self.assertEqual(queue["files"][0]["status"], "ready")
-        log = self.output / "_logs/nested/movie name.mp4.av1.log"
+        log = self.output / "_logs/nested/deep/movie name.mp4.av1.log"
         self.assertTrue(log.is_file())
-        self.assertFalse((self.output / "nested/movie name.mp4.av1.log").exists())
+        self.assertFalse((self.output / "nested").exists())
+
+    def test_failed_encode_keeps_preexisting_directory(self):
+        self.source("nested/deep/movie.mp4")
+        queue = self.queue()
+        existing = self.output / "nested"
+        existing.mkdir(parents=True)
+        with patch.object(vt.subprocess, "run", side_effect=OSError("encoder failed")):
+            self.assertEqual(vt.run(queue, 30, False), 1)
+        self.assertTrue(existing.is_dir())
+        self.assertFalse((existing / "deep").exists())
+
+    def test_failed_encode_keeps_files_added_to_new_directory(self):
+        self.source()
+        queue = self.queue()
+        added = self.output / "nested/keep.txt"
+
+        def fail_encode(cmd, **kwargs):
+            added.write_text("keep", encoding="utf-8")
+            raise subprocess.CalledProcessError(1, cmd)
+
+        with patch.object(vt.subprocess, "run", side_effect=fail_encode):
+            self.assertEqual(vt.run(queue, 30, False), 1)
+        self.assertEqual(added.read_text(encoding="utf-8"), "keep")
+        self.assertFalse(list(added.parent.glob(".transcode-*")))
 
     def test_success_validates_and_publishes_smaller_output(self):
         source = self.source()
@@ -163,6 +187,8 @@ class WorkflowTests(unittest.TestCase):
                 ):
                     self.assertEqual(vt.run(queue, 30, False), 0)
                 self.assertFalse(list(self.output.rglob("*.mkv")))
+                self.assertFalse((self.output / "nested").exists())
+                self.assertTrue((self.output / "_logs/nested/movie name.mp4.av1.log").is_file())
                 self.assertEqual(queue["files"][0]["status"], "skip")
                 self.assertIn("No size saving", queue["files"][0]["reason"])
 
@@ -371,6 +397,7 @@ class WorkflowTests(unittest.TestCase):
         ):
             self.assertEqual(vt.run(queue, 28, False, delete_original=True), 1)
         self.assertTrue(source.exists())
+        self.assertFalse((self.output / "nested").exists())
 
     def test_flush_failure_keeps_source_and_published_output(self):
         source = self.source()
@@ -812,6 +839,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(queue["files"][0]["status"], "ready")
         self.assertFalse(list(self.output.rglob("*.mkv")))
         self.assertFalse(list(self.output.rglob(".transcode-*")))
+        self.assertFalse((self.output / "nested").exists())
 
     def test_stop_current_during_full_decode_keeps_original(self):
         source = self.source()
