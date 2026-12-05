@@ -17,7 +17,8 @@
 # Inputs/outputs: file/folder paths or JSON queue -> MKV videos and _logs/ logs.
 # Side effects: writes outputs, temporary files and logs. Empty destination folders
 # created for an attempt are cleaned up. Queued runs also move old logs under OUTPUT/_logs/.
-# Diagnostics go to stderr and per-file logs. Reports and dry-run commands use stdout.
+# Bounded FFmpeg failure diagnostics go to stderr and per-file logs.
+# Skip reasons go to stderr. Batch statistics and dry-run commands use stdout.
 # Rescans update matching queues and keep history for unchanged or missing sources.
 # Runs save reduction statistics and no-size-saving/missing statuses in the queue.
 # --delete-original permanently deletes sources after a smaller validated output is saved.
@@ -67,14 +68,16 @@ EXTENSIONS = {
 ENCODERS = {"av1": "av1_nvenc", "hevc": "hevc_nvenc"}
 NO_SIZE_SAVING_PREFIX = "No size saving at quality "
 MISSING_SOURCE_REASON = "Source file not found"
+FFMPEG_DIAGNOSTIC_BYTES = 4096
+FFMPEG_DIAGNOSTIC_LINES = 20
 LOGGER = logging.getLogger(__name__)
 ATTEMPT_LOGGER = logging.getLogger(f"{__name__}.attempt")
 ATTEMPT_LOGGER.setLevel(logging.INFO)
 ATTEMPT_LOGGER.propagate = False
-ATTEMPT_FORMAT = logging.Formatter(
+LOG_FORMATTER = logging.Formatter(
     "%(asctime)s %(levelname)-7s %(message)s", datefmt="%Y-%m-%dT%H:%M:%SZ"
 )
-ATTEMPT_FORMAT.converter = time.gmtime
+LOG_FORMATTER.converter = time.gmtime
 
 
 class RuntimeLimitExceeded(Exception):
@@ -148,7 +151,7 @@ def walk_error(error):
     raise error
 
 
-def walk_files(root, output, *, onerror=walk_error, direct=False):
+def walk_files(root, output, *, onerror=walk_error, on_skip=None):
     for folder, dirs, names in os.walk(root, onerror=onerror):
         base = Path(folder)
         children = sorted(dirs)
@@ -156,12 +159,14 @@ def walk_files(root, output, *, onerror=walk_error, direct=False):
         for name in children:
             child = base / name
             if child.is_symlink():
-                if direct:
-                    LOGGER.warning("Skipped %s: symbolic link", child)
+                if on_skip is not None:
+                    on_skip(child, "symbolic link")
                 continue
             if child.resolve() == output:
                 continue
-            if direct and (child == output / "_logs" or name.startswith(".transcode-")):
+            if on_skip is not None and (
+                child == output / "_logs" or name.startswith(".transcode-")
+            ):
                 continue
             dirs.append(name)
         for name in sorted(names):
@@ -242,7 +247,7 @@ def scan(root, output, codec, *, existing=None):
     return {**(existing or queue), "files": list(files.values())}
 
 
-def direct_input_files(inputs, output, onerror):
+def direct_input_files(inputs, output, onerror, on_skip):
     generated = tuple(
         f".{codec}.{suffix}" for codec in ENCODERS for suffix in ("mkv", "nfo", "log")
     )
@@ -250,10 +255,10 @@ def direct_input_files(inputs, output, onerror):
         try:
             mode = path.lstat().st_mode
             if S_ISLNK(mode):
-                LOGGER.warning("Skipped %s: symbolic link", path)
+                on_skip(path, "symbolic link")
             elif S_ISDIR(mode):
                 root = path.resolve()
-                for source in walk_files(root, output, onerror=onerror, direct=True):
+                for source in walk_files(root, output, onerror=onerror, on_skip=on_skip):
                     if not source.name.lower().endswith(generated):
                         yield source, source.relative_to(root)
             else:
@@ -262,19 +267,21 @@ def direct_input_files(inputs, output, onerror):
             onerror(error)
 
 
-def prepare_direct(inputs, output, codec):
+def prepare_direct(inputs, output, codec, outcomes):
     output = output.resolve()
     queue = {"version": 1, "output": str(output), "codec": codec, "files": []}
     seen = set()
     verified = []
-    failed = False
 
     def report_walk_error(error):
-        nonlocal failed
-        failed = True
+        outcomes["failed"] += 1
         LOGGER.error("Could not read input: %s", error)
 
-    for source, relative in direct_input_files(inputs, output, report_walk_error):
+    def report_skip(source, reason):
+        outcomes["skipped"] += 1
+        LOGGER.warning("Skipped %s: %s", source, reason)
+
+    for source, relative in direct_input_files(inputs, output, report_walk_error, report_skip):
         if source in seen:
             continue
         seen.add(source)
@@ -282,18 +289,18 @@ def prepare_direct(inputs, output, codec):
         try:
             stat = source.lstat()
             if not S_ISREG(stat.st_mode):
-                LOGGER.warning("Skipped %s: not a regular file", source)
+                report_skip(source, "not a regular file")
                 continue
             if source.suffix.lower() not in EXTENSIONS:
-                LOGGER.warning("Skipped %s: unsupported video extension", source)
+                report_skip(source, "unsupported video extension")
                 continue
             inspect_video(source, row, stat, direct=True)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            failed = True
+            outcomes["failed"] += 1
             LOGGER.error("Could not inspect %s: %s", source, error)
         else:
             if row["status"] == "skip":
-                LOGGER.warning("Skipped %s: %s", source, row["reason"])
+                report_skip(source, row["reason"])
             else:
                 verified.append((source, row))
 
@@ -312,7 +319,7 @@ def prepare_direct(inputs, output, codec):
                 raise ValueError(
                     f"Output collision at {parent}: {destinations[parent]} and {source}"
                 )
-    return queue, direct_sources, failed
+    return queue, direct_sources
 
 
 def paths(queue, row, check_source=True, *, direct_source=None):
@@ -345,7 +352,7 @@ def command(source, dest, codec, quality):
         "ffmpeg",
         "-hide_banner",
         "-loglevel",
-        "warning",
+        "error",
         "-nostats",
         "-nostdin",
         "-n",
@@ -383,13 +390,13 @@ def format_command(cmd):
 def attempt_log(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     handler = logging.FileHandler(path, encoding="utf-8", errors="backslashreplace")
-    handler.setFormatter(ATTEMPT_FORMAT)
+    handler.setFormatter(LOG_FORMATTER)
     attempt = object()
     handler.addFilter(lambda record: getattr(record, "attempt", None) is attempt)
     logger = logging.LoggerAdapter(ATTEMPT_LOGGER, {"attempt": attempt})
     ATTEMPT_LOGGER.addHandler(handler)
     try:
-        yield logger, handler.stream
+        yield logger
     except KeyboardInterrupt:
         logger.warning("Interrupted by user")
         raise
@@ -404,12 +411,39 @@ def attempt_log(path):
         handler.close()
 
 
-def run_ffmpeg(stage, cmd, log, stream, deadline):
-    log.info("FFmpeg %s command: %s", stage, format_command(cmd))
-    try:
-        run_subprocess(cmd, stdout=stream, stderr=stream, check=True, deadline=deadline)
-    except subprocess.CalledProcessError as error:
-        raise ValueError(f"FFmpeg {stage} failed (exit code {error.returncode})") from error
+def run_ffmpeg(stage, cmd, *, log=None, source=None, deadline=None, timeout=None):
+    if log is not None:
+        log.info("FFmpeg %s command: %s", stage, format_command(cmd))
+    # Spool stderr so a noisy encode cannot fill memory or the persistent attempt log.
+    with tempfile.TemporaryFile() as diagnostics:
+        try:
+            run_subprocess(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=diagnostics,
+                check=True,
+                deadline=deadline,
+                timeout=timeout,
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            size = diagnostics.seek(0, os.SEEK_END)
+            start = max(0, size - FFMPEG_DIAGNOSTIC_BYTES)
+            diagnostics.seek(start)
+            lines = (
+                diagnostics.read(FFMPEG_DIAGNOSTIC_BYTES).decode("utf-8", "replace").splitlines()
+            )
+            details = [line for line in lines if line.strip()]
+            tail = details[-FFMPEG_DIAGNOSTIC_LINES:]
+            if start or len(details) > len(tail):
+                tail.insert(0, "Earlier diagnostics truncated")
+            context = stage if source is None else f"{stage} for {source}"
+            for line in tail:
+                LOGGER.error("FFmpeg %s: %s", context, line)
+                if log is not None:
+                    log.error("FFmpeg %s: %s", stage, line)
+            if isinstance(error, subprocess.CalledProcessError):
+                raise ValueError(f"FFmpeg {stage} failed (exit code {error.returncode})") from error
+            raise
 
 
 def publish(temp, dest):
@@ -601,7 +635,7 @@ def encode_one(
     path = (
         log_path if log_path is not None else dest.parent / "_logs" / dest.with_suffix(".log").name
     )
-    with attempt_log(path) as (log, stream):
+    with attempt_log(path) as log:
         log.info("Transcoding %s -> %s", source, dest)
         with (
             output_directory(dest.parent),
@@ -615,7 +649,13 @@ def encode_one(
             nfo_dest = dest.with_suffix(".nfo") if nfo is not None and not delete_nfo else None
             if nfo_dest is not None and os.path.lexists(nfo_dest):
                 raise FileExistsError(f"Destination NFO already exists: {nfo_dest}")
-            run_ffmpeg("encode", command(source, temp, codec, quality), log, stream, deadline)
+            run_ffmpeg(
+                "encode",
+                command(source, temp, codec, quality),
+                log=log,
+                source=source,
+                deadline=deadline,
+            )
             info = probe(temp, deadline=deadline)
             videos = [s for s in info["streams"] if s.get("codec_type") == "video"]
             if len(videos) != 1 or videos[0].get("codec_name") != codec:
@@ -627,7 +667,7 @@ def encode_one(
             output_bytes = temp.stat().st_size
             if output_bytes >= source.stat().st_size:
                 log.info("No size saving. Discarded encoded output (%s)", format_size(output_bytes))
-                LOGGER.info("No size saving: %s", source)
+                LOGGER.info("Skipped %s: no size saving at quality %s", source, quality)
                 return "no_size_saving"
             if delete_original:
                 # Full video/audio decoding is required before discarding the source.
@@ -651,9 +691,9 @@ def encode_one(
                         "null",
                         "-",
                     ],
-                    log,
-                    stream,
-                    deadline,
+                    log=log,
+                    source=source,
+                    deadline=deadline,
                 )
             if nfo_dest is not None:
                 staged = Path(folder) / "video.nfo"
@@ -766,7 +806,7 @@ def format_size(size):
     return f"{size} B"
 
 
-def print_stats(files, label="Compression statistics", show_files=True):
+def print_stats(files, label="Compression statistics", show_files=True, *, show_status_counts=True):
     print(f"\n{label}:", flush=True)
     original_total = output_total = count = 0
     header_printed = False
@@ -803,7 +843,7 @@ def print_stats(files, label="Compression statistics", show_files=True):
     print(f"\nTotal: {count} file{'s' if count != 1 else ''}")
     print(f"Size:  {format_size(original_total)} -> {format_size(output_total)}")
     print(f"Saved: {format_size(saved_total)} ({percent:.2f}%)", flush=True)
-    if show_files:
+    if show_files and show_status_counts:
         skipped = sum(row["status"] == "skip" for row in files)
         print(
             f"Skipped: {skipped} | Without stats: {len(files) - count} (includes skipped)",
@@ -811,7 +851,16 @@ def print_stats(files, label="Compression statistics", show_files=True):
         )
 
 
-def mark_missing_sources(queue, dry_run, queue_path, deadline=None):
+def print_outcomes(outcomes, completed, dry_run):
+    preview = f" | Previewed: {outcomes['previewed']}" if dry_run else ""
+    print(
+        f"Transcoded: {completed} | Skipped: {outcomes['skipped']} | "
+        f"Failed: {outcomes['failed']}{preview}",
+        flush=True,
+    )
+
+
+def mark_missing_sources(queue, dry_run, queue_path, outcomes, deadline=None):
     missing = set()
     changed = False
     try:
@@ -822,7 +871,8 @@ def mark_missing_sources(queue, dry_run, queue_path, deadline=None):
                 source.stat()
             except FileNotFoundError:
                 missing.add(row["source"])
-                LOGGER.info("Missing, skipped: %s", row["source"])
+                outcomes["skipped"] += 1
+                LOGGER.info("Skipped %s: %s", row["source"], MISSING_SOURCE_REASON)
                 if not dry_run and row["status"] != "missing":
                     row.update(status="missing", reason=MISSING_SOURCE_REASON)
                     changed = True
@@ -844,7 +894,10 @@ def run(
     *,
     delete_nfo=False,
     direct_sources=None,
+    outcomes=None,
 ):
+    if outcomes is None:
+        outcomes = Counter()
     completed = []
     deadline = time.monotonic() + max_runtime if max_runtime is not None else None
     try:
@@ -858,6 +911,7 @@ def run(
             completed,
             deadline,
             stop_current,
+            outcomes=outcomes,
             delete_nfo=delete_nfo,
             direct_sources=direct_sources,
         )
@@ -872,7 +926,8 @@ def run(
             print_stats(completed, label="This run", show_files=False)
             print_stats(queue.get("files", []), label="Overall queue")
         else:
-            print_stats(queue["files"], label="This run")
+            print_stats(queue["files"], label="This run", show_status_counts=False)
+        print_outcomes(outcomes, len(completed), dry_run)
 
 
 def is_encode_candidate(row, quality):
@@ -896,6 +951,7 @@ def process_queue(
     deadline=None,
     stop_current=False,
     *,
+    outcomes,
     delete_nfo=False,
     direct_sources=None,
 ):
@@ -904,7 +960,7 @@ def process_queue(
     missing = set()
     if direct_sources is None:
         try:
-            missing = mark_missing_sources(queue, dry_run, queue_path, deadline=deadline)
+            missing = mark_missing_sources(queue, dry_run, queue_path, outcomes, deadline=deadline)
         except (OSError, ValueError) as error:
             LOGGER.error("Could not check or save missing sources. Stopping batch: %s", error)
             return 1
@@ -914,7 +970,6 @@ def process_queue(
             except (OSError, ValueError) as error:
                 LOGGER.error("Could not move old logs. Stopping batch: %s", error)
                 return 1
-    failures = 0
     attempted = 0
     for row in queue["files"]:
         if deadline is not None and time.monotonic() >= deadline:
@@ -923,8 +978,16 @@ def process_queue(
             LOGGER.info("Maximum runtime reached. No further files will be started.")
             break
         if limit is not None and attempted >= limit:
+            LOGGER.info(
+                "File limit reached (%d attempts). No further files will be started.", limit
+            )
             break
-        if row["source"] in missing or not is_encode_candidate(row, quality):
+        if row["source"] in missing:
+            continue
+        if not is_encode_candidate(row, quality):
+            reason = row.get("reason") or f"marked {row['status']} in queue"
+            LOGGER.info("Skipped %s: %s", row["source"], reason)
+            outcomes["skipped"] += 1
             continue
         path_options = {}
         if direct_sources is not None:
@@ -933,7 +996,8 @@ def process_queue(
         try:
             source, dest = paths(queue, row, check_source=False, **path_options)
             if dest.exists():
-                LOGGER.info("Output exists, skipped: %s", row["source"])
+                LOGGER.info("Skipped %s: output already exists at %s", source, dest)
+                outcomes["skipped"] += 1
                 continue
             source, dest = paths(queue, row, **path_options)
             # Path checks on network drives can consume the remaining time budget.
@@ -954,6 +1018,7 @@ def process_queue(
                     elif not delete_nfo:
                         action = "move" if delete_original and not shared else "copy"
                         print(f"Would {action} NFO sidecar: {nfo} -> {dest.with_suffix('.nfo')}")
+                outcomes["previewed"] += 1
             else:
                 log_path = log_path_for(queue, dest)
                 LOGGER.info("Transcoding %s", row["source"])
@@ -971,6 +1036,7 @@ def process_queue(
                 )
                 if result == "no_size_saving":
                     row.update(status="skip", reason=f"{NO_SIZE_SAVING_PREFIX}{quality}")
+                    outcomes["skipped"] += 1
                 elif isinstance(result, dict):
                     if row["status"] == "skip":
                         row["status"] = "ready"
@@ -988,10 +1054,10 @@ def process_queue(
                         )
                         return 1
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            failures += 1
+            outcomes["failed"] += 1
             log_detail = f" (log: {log_path})" if log_path is not None else ""
             LOGGER.error("%s: %s%s", row["source"], error, log_detail)
-    return int(failures > 0)
+    return int(outcomes["failed"] > 0)
 
 
 def positive_int(value):
@@ -1069,6 +1135,38 @@ def require_tool(tool):
         raise ValueError(f"{tool} is missing from PATH; see README.md for installation")
 
 
+def check_gpu_encoder(encoder):
+    try:
+        run_ffmpeg(
+            "GPU check",
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostats",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=640x360:rate=1",
+                "-frames:v",
+                "1",
+                "-c:v",
+                encoder,
+                "-f",
+                "null",
+                "-",
+            ],
+            timeout=60,
+        )
+    except (ValueError, subprocess.TimeoutExpired) as error:
+        raise ValueError(
+            f"GPU encoder {encoder} is unavailable. Check your NVIDIA GPU/driver and FFmpeg build. "
+            f"{error}"
+        ) from error
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__ or "Scan and GPU-transcode videos; originals are kept by default."
@@ -1098,6 +1196,8 @@ def main():
     args = parser.parse_args()
     if args.action in ("run", "transcode") and args.stop_current and args.max_runtime is None:
         parser.error("--stop-current requires --max-runtime")
+    outcomes = Counter()
+    batch_started = False
     try:
         if args.action == "stats":
             with args.queue.open(encoding="utf-8") as handle:
@@ -1114,51 +1214,19 @@ def main():
             print(f"Queue: {args.queue}; {dict(Counter(r['status'] for r in queue['files']))}")
             return int(any(r["status"] == "error" for r in queue["files"]))
         direct_options = {}
-        inspection_failed = False
         if args.action == "transcode":
-            queue, direct_sources, inspection_failed = prepare_direct(
-                args.inputs, args.output, args.codec
-            )
+            queue, direct_sources = prepare_direct(args.inputs, args.output, args.codec, outcomes)
             direct_options["direct_sources"] = direct_sources
+            direct_options["outcomes"] = outcomes
             if direct_sources and not args.dry_run:
                 require_tool("ffmpeg")
         else:
             with args.queue.open(encoding="utf-8") as handle:
                 queue = json.load(handle)
         if not args.dry_run and (args.action == "run" or queue["files"]):
-            encoder = ENCODERS[queue["codec"]]
-            check = subprocess.run(
-                [
-                    "ffmpeg",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-nostdin",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "color=size=640x360:rate=1",
-                    "-frames:v",
-                    "1",
-                    "-c:v",
-                    encoder,
-                    "-f",
-                    "null",
-                    "-",
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=60,
-                check=False,
-            )
-            if check.returncode:
-                raise ValueError(
-                    f"GPU encoder {encoder} is unavailable. Check your NVIDIA GPU/driver "
-                    f"and FFmpeg build. No CPU fallback.\n{check.stderr}"
-                )
-        result = run(
+            check_gpu_encoder(ENCODERS[queue["codec"]])
+        batch_started = True
+        return run(
             queue,
             args.quality,
             args.dry_run,
@@ -1170,15 +1238,20 @@ def main():
             delete_nfo=args.delete_nfo,
             **direct_options,
         )
-        return result or int(inspection_failed)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         LOGGER.error("%s", error)
         return 1
     except KeyboardInterrupt:
         LOGGER.warning("Interrupted. Unfinished temporary output removed. Completed outputs kept.")
         return 130
+    finally:
+        if args.action in ("run", "transcode") and not batch_started:
+            print_stats([], label="This run", show_files=False)
+            print_outcomes(outcomes, 0, args.dry_run)
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(levelname)-7s %(message)s")
+    console = logging.StreamHandler()
+    console.setFormatter(LOG_FORMATTER)
+    logging.basicConfig(level=logging.INFO, handlers=[console])
     sys.exit(main())

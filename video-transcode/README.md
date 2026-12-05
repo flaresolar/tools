@@ -78,9 +78,10 @@ Originals are kept by default. `--delete-original` permanently deletes an origin
 only after the smaller output has passed the same validation and full decode checks
 as a queued run. `--delete-nfo` applies the same sidecar deletion rules.
 
-Direct mode prints statistics for the current batch and writes attempt logs in
-`--output/_logs`. It creates no queue or saved statistics history. Run
-`python3 video_transcode.py transcode --help` for all options.
+Direct mode prints compression statistics and counts of transcoded, skipped,
+and failed inputs for the current batch. Dry runs also count encode previews.
+Attempt logs go in `--output/_logs`. Direct mode creates no queue or saved
+statistics history. Run `python3 video_transcode.py transcode --help` for all options.
 
 ## Scan, review, run
 
@@ -214,7 +215,10 @@ do not record successful-output statistics.
 
 Every run prints per-file saved compression statistics, totals for successful
 transcodes in **this run**, and cumulative **overall queue** totals. Summaries also
-print when processing fails or is interrupted. Per-file rows use a compact table
+print when processing fails or is interrupted. The last line reports counts for
+this invocation. A file deferred by a runtime or file-count limit has no outcome
+yet. A batch-level error such as an unavailable GPU is reported in the logs
+before the summary. Per-file rows use a compact table
 with basename-only filenames, shortened to 36 characters with `...` in the middle
 when needed; full filenames remain in the JSON. Sizes use decimal GB/MB/KB with
 two decimal places. Skipped entries and entries without saved statistics are
@@ -350,15 +354,18 @@ files currently present. Each attempt records its NFO actions in the per-file lo
 
 ## Logs and diagnostics
 
-Console diagnostics go to stderr with `INFO`, `WARNING`, or `ERROR` levels.
-Statistics, scan summaries, and dry-run commands go to stdout. For a file that
-fails during an attempt, the console error includes the path to its diagnostic log.
+Diagnostics use Python logging with UTC timestamps and `INFO`, `WARNING`, or
+`ERROR` levels. Console diagnostics and skip reasons go to stderr. Statistics,
+scan summaries, and dry-run commands go to stdout. For a failed attempt, the
+console error identifies the source, the failure, and the per-file log path.
 
 Each attempt appends to `OUTPUT/_logs/<relative folder>/movie.mp4.av1.log`.
-Entries include UTC timestamps, the FFmpeg commands, and the outcome. FFmpeg
-warnings and errors appear below the relevant command without progress counters.
-Retries append to the same log. The source folder structure keeps duplicate
-filenames in separate logs.
+Entries include the FFmpeg commands and the outcome. FFmpeg runs at error level
+with progress counters disabled. When an encode or validation decode fails,
+the console and per-file log show up to 20 diagnostic lines from the last
+4 KiB of FFmpeg stderr. Earlier output is marked as truncated. The startup
+GPU check uses the same limits and reports to the console. Retries append to
+the same log. The source folder structure keeps duplicate filenames in separate logs.
 
 Before encoding, real runs move old logs beside outputs into `_logs` for all
 queue entries, including skipped and completed entries. If the destination log

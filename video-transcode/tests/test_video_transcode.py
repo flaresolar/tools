@@ -102,6 +102,7 @@ class WorkflowTests(unittest.TestCase):
         for path in (notes, audio, cover):
             self.assertTrue(any(str(path) in item for item in logs.output))
         preview = output.getvalue()
+        self.assertIn("Transcoded: 0 | Skipped: 3 | Failed: 0 | Previewed: 2", preview)
         for name in ("movie name.MP4", "extra.mp4"):
             self.assertIn(f"-> {self.output / (name + '.hevc.mkv')}", preview)
         self.assertNotIn("episode.mp4", preview)
@@ -183,11 +184,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn(str(missing), "\n".join(logs.output))
         self.assertIn("invalid media", "\n".join(logs.output))
         self.assertIn(f"{valid} -> {self.output / 'valid.mp4.av1.mkv'}", output.getvalue())
+        self.assertIn("Transcoded: 0 | Skipped: 0 | Failed: 2 | Previewed: 1", output.getvalue())
 
     def test_direct_delete_only_after_success_and_saves_no_queue(self):
         failed = self.source("failed.mp4")
         no_saving = self.source("large_output.mp4")
         successful = self.source("successful.mp4")
+        output = io.StringIO()
 
         def ffmpeg(cmd, **kwargs):
             if str(failed) in cmd:
@@ -202,12 +205,15 @@ class WorkflowTests(unittest.TestCase):
             patch.object(vt.subprocess, "run", side_effect=ffmpeg),
             patch.object(vt, "probe", side_effect=[metadata()] * 3 + [metadata("av1")] * 2),
             patch.object(vt, "save_queue", side_effect=AssertionError("no queue")),
-            self.assertLogs(vt.LOGGER, level="ERROR"),
-            redirect_stdout(io.StringIO()),
+            self.assertLogs(vt.LOGGER, level="INFO") as logs,
+            redirect_stdout(output),
         ):
             self.assertEqual(
                 self.direct_cli(failed, no_saving, successful, options=("--delete-original",)), 1
             )
+        self.assertIn(f"Skipped {no_saving}: no size saving at quality 28", "\n".join(logs.output))
+        self.assertIn("Transcoded: 1 | Skipped: 1 | Failed: 1", output.getvalue())
+        self.assertIn("Saved: 593 B (98.83%)", output.getvalue())
         self.assertTrue(failed.exists())
         self.assertTrue(no_saving.exists())
         self.assertFalse(successful.exists())
@@ -215,6 +221,26 @@ class WorkflowTests(unittest.TestCase):
             sorted(path.name for path in self.output.iterdir()),
             ["_logs", "successful.mp4.av1.mkv"],
         )
+
+    def test_direct_gpu_check_failure_logs_diagnostics_and_prints_summary(self):
+        source = self.source()
+        output = io.StringIO()
+
+        def fail_gpu_check(cmd, **kwargs):
+            kwargs["stderr"].write(b"Cannot load libcuda\nDriver unavailable\n")
+            raise subprocess.CalledProcessError(1, cmd)
+
+        with (
+            patch.object(vt, "probe", return_value=metadata()),
+            patch.object(vt.subprocess, "run", side_effect=fail_gpu_check),
+            self.assertLogs(vt.LOGGER, level="ERROR") as console,
+            redirect_stdout(output),
+        ):
+            self.assertEqual(self.direct_cli(source), 1)
+        self.assertIn("ERROR:video_transcode:FFmpeg GPU check: Cannot load libcuda", console.output)
+        self.assertIn("ERROR:video_transcode:FFmpeg GPU check: Driver unavailable", console.output)
+        self.assertIn("GPU encoder av1_nvenc is unavailable", "\n".join(console.output))
+        self.assertIn("Transcoded: 0 | Skipped: 0 | Failed: 0", output.getvalue())
 
     def test_recursive_scan_excludes_outputs_and_handles_spaces(self):
         self.source("nested/a ü.MP4")
@@ -361,7 +387,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("libsvtav1", cmd)
         self.assertIn("-n", cmd)
         self.assertIn("-nostats", cmd)
-        self.assertEqual(cmd[cmd.index("-loglevel") + 1], "warning")
+        self.assertEqual(cmd[cmd.index("-loglevel") + 1], "error")
 
     def test_path_escape_and_modified_source_rejected(self):
         source = self.source()
@@ -503,12 +529,22 @@ class WorkflowTests(unittest.TestCase):
                 vt.publish(source, dest)
 
     def test_edited_queue_can_skip_files(self):
-        self.source()
+        self.source("manual.mp4")
+        self.source("recorded.mp4")
         queue = self.queue()
         queue["files"][0]["status"] = "skip"
-        with patch.object(vt, "encode_one") as encode:
-            self.assertEqual(vt.run(queue, 30, False), 0)
+        queue["files"][1].update(status="skip", reason="No size saving at quality 28")
+        output = io.StringIO()
+        with (
+            patch.object(vt, "encode_one") as encode,
+            self.assertLogs(vt.LOGGER, level="INFO") as logs,
+            redirect_stdout(output),
+        ):
+            self.assertEqual(vt.run(queue, 28, False), 0)
         encode.assert_not_called()
+        self.assertIn("Skipped manual.mp4: marked skip in queue", "\n".join(logs.output))
+        self.assertIn("Skipped recorded.mp4: No size saving at quality 28", "\n".join(logs.output))
+        self.assertIn("Transcoded: 0 | Skipped: 2 | Failed: 0", output.getvalue())
 
     def test_symlink_escape_rejected(self):
         self.source()
@@ -871,18 +907,27 @@ class WorkflowTests(unittest.TestCase):
 
         def fail_decode(cmd, **kwargs):
             if cmd[-1] == "-":
+                kwargs["stderr"].write(b"Invalid frame data\n")
                 raise subprocess.CalledProcessError(1, cmd)
             fake_ffmpeg(cmd, **kwargs)
 
         with (
             patch.object(vt.subprocess, "run", side_effect=fail_decode),
             patch.object(vt, "probe", return_value=metadata("av1")),
+            self.assertLogs(vt.LOGGER, "ERROR") as console,
         ):
             self.assertEqual(
                 vt.run(self.queue(), 28, False, delete_original=True, delete_nfo=True), 1
             )
         self.assertTrue(source.exists())
         self.assertTrue(sidecar.is_file())
+        self.assertIn(
+            f"FFmpeg validation decode for {source}: Invalid frame data", console.output[0]
+        )
+        log = next(self.output.rglob("*.log"))
+        self.assertIn(
+            "ERROR   FFmpeg validation decode: Invalid frame data", log.read_text(encoding="utf-8")
+        )
 
     def test_delete_flag_keeps_source_on_no_saving_or_invalid_output(self):
         source = self.source()
@@ -1173,6 +1218,26 @@ class WorkflowTests(unittest.TestCase):
             ["_logs/first/movie.mp4.av1.log", "_logs/second/movie.mp4.av1.log"],
         )
 
+    def test_success_keeps_ffmpeg_diagnostics_quiet(self):
+        source = self.source()
+        queue = self.queue()
+
+        def encode(cmd, **kwargs):
+            kwargs["stderr"].write(b"Recoverable diagnostic\n")
+            fake_ffmpeg(cmd, **kwargs)
+
+        with (
+            patch.object(vt.subprocess, "run", side_effect=encode),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+            self.assertLogs(vt.LOGGER, "INFO") as console,
+        ):
+            self.assertEqual(vt.run(queue, 28, False), 0)
+        self.assertTrue(source.exists())
+        log = next(self.output.rglob("*.log"))
+        self.assertIn("Published output", log.read_text(encoding="utf-8"))
+        self.assertNotIn("Recoverable diagnostic", log.read_text(encoding="utf-8"))
+        self.assertNotIn("Recoverable diagnostic", "\n".join(console.output))
+
     def test_logs_append_existing_diagnostics_on_retry(self):
         self.source()
         queue = self.queue()
@@ -1181,7 +1246,8 @@ class WorkflowTests(unittest.TestCase):
         log.write_text("previous attempt\n", encoding="utf-8")
 
         def fail_encode(cmd, **kwargs):
-            kwargs["stderr"].write("FFmpeg diagnostic detail\n")
+            kwargs["stderr"].write(b"old repeated detail\n" * 1000)
+            kwargs["stderr"].write(b"FFmpeg diagnostic detail\nFinal diagnostic\n")
             raise subprocess.CalledProcessError(7, cmd)
 
         with (
@@ -1194,16 +1260,19 @@ class WorkflowTests(unittest.TestCase):
         self.assertRegex(lines[1], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ INFO\s+Transcoding ")
         self.assertIn("FFmpeg encode command: ffmpeg ", lines[2])
         self.assertIn("movie name.mp4", lines[2])
-        self.assertEqual(lines[3], "FFmpeg diagnostic detail")
-        self.assertRegex(lines[4], r" ERROR\s+FFmpeg encode failed \(exit code 7\)$")
-        self.assertEqual(len(console.records), 1)
-        self.assertIn(str(log), console.records[0].getMessage())
-        self.assertNotIn("FFmpeg diagnostic detail", console.records[0].getMessage())
+        self.assertRegex(lines[3], r"Z ERROR\s+FFmpeg encode: .*truncated")
+        self.assertRegex(lines[-3], r"Z ERROR\s+FFmpeg encode: FFmpeg diagnostic detail$")
+        self.assertRegex(lines[-2], r"Z ERROR\s+FFmpeg encode: Final diagnostic$")
+        self.assertRegex(lines[-1], r" ERROR\s+FFmpeg encode failed \(exit code 7\)$")
+        self.assertLessEqual(len(console.records), 22)
+        self.assertIn(str(log), console.records[-1].getMessage())
+        self.assertIn("FFmpeg diagnostic detail", console.records[-3].getMessage())
+        self.assertIn("movie name.mp4", console.records[-3].getMessage())
 
     def test_overlapping_attempt_logs_only_receive_their_own_records(self):
         first = self.output / "_logs/first.log"
         second = self.output / "_logs/second.log"
-        with vt.attempt_log(first) as (first_log, _), vt.attempt_log(second) as (second_log, _):
+        with vt.attempt_log(first) as first_log, vt.attempt_log(second) as second_log:
             first_log.info("first attempt")
             second_log.warning("second attempt")
         self.assertNotIn("second attempt", first.read_text(encoding="utf-8"))
