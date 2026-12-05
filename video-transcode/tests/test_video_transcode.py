@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import video_transcode as vt
 
@@ -50,6 +50,171 @@ class WorkflowTests(unittest.TestCase):
             patch.object(vt.shutil, "which", return_value="ffprobe"),
         ):
             return vt.main()
+
+    def direct_cli(self, *inputs, output=None, options=()):
+        argv = ["video_transcode.py", "transcode", *map(str, inputs)]
+        argv.extend(("--output", str(self.output if output is None else output), *options))
+        with (
+            patch.object(vt.sys, "argv", argv),
+            patch.object(vt.shutil, "which", return_value="ffprobe") as which,
+        ):
+            status = vt.main()
+            if "--dry-run" in options:
+                which.assert_called_once_with("ffprobe")
+            return status
+
+    def test_direct_dry_run_verifies_mixed_inputs_and_preserves_layout(self):
+        explicit = self.source("another/movie name.MP4")
+        nested = self.source("nested/show/episode.mp4")
+        notes = self.source("nested/notes.txt")
+        audio = self.source("nested/audio.mp4")
+        cover = self.source("nested/cover.mp4")
+        extra = self.source("nested/extra.mp4")
+        before = sorted(self.root.rglob("*"))
+        output = io.StringIO()
+
+        def probe(path):
+            if path == audio:
+                return {"streams": [{"codec_type": "audio"}]}
+            if path == cover:
+                return metadata(disposition={"attached_pic": 1})
+            return metadata()
+
+        with (
+            patch.object(vt, "probe", side_effect=probe) as inspect,
+            patch.object(vt.subprocess, "run", side_effect=AssertionError("no encoding")),
+            self.assertLogs(vt.LOGGER, level="WARNING") as logs,
+            redirect_stdout(output),
+        ):
+            self.assertEqual(
+                self.direct_cli(
+                    explicit,
+                    self.root / "nested",
+                    nested,
+                    options=("--dry-run", "--codec", "hevc", "--quality", "31", "--limit", "2"),
+                ),
+                0,
+            )
+        self.assertEqual(
+            inspect.call_args_list,
+            [call(path) for path in (explicit, audio, cover, extra, nested)],
+        )
+        for path in (notes, audio, cover):
+            self.assertTrue(any(str(path) in item for item in logs.output))
+        preview = output.getvalue()
+        for name in ("movie name.MP4", "extra.mp4"):
+            self.assertIn(f"-> {self.output / (name + '.hevc.mkv')}", preview)
+        self.assertNotIn("episode.mp4", preview)
+        self.assertIn("-cq:v:0 31", preview)
+        self.assertEqual(sorted(self.root.rglob("*")), before)
+
+    def test_direct_recursive_same_and_nested_output_excludes_generated_files(self):
+        source = self.source("nested/movie.mp4")
+        self.source("nested/previous.mp4.hevc.mkv")
+        self.source("nested/.transcode-abandoned/video.mkv")
+        self.source("_logs/video.mkv")
+        before = sorted(self.root.rglob("*"))
+        output = io.StringIO()
+        with patch.object(vt, "probe", return_value=metadata()) as inspect, redirect_stdout(output):
+            self.assertEqual(
+                self.direct_cli(self.root, output=self.root, options=("--dry-run",)), 0
+            )
+        inspect.assert_called_once_with(source)
+        self.assertIn(f"-> {self.root / 'nested/movie.mp4.av1.mkv'}", output.getvalue())
+        self.assertEqual(sorted(self.root.rglob("*")), before)
+
+        self.source("converted/previous.mp4")
+        with (
+            patch.object(vt, "probe", return_value=metadata()) as inspect,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(self.direct_cli(self.root, options=("--dry-run",)), 0)
+        self.assertNotIn(call(self.output / "previous.mp4"), inspect.call_args_list)
+
+    def test_direct_rejects_destination_collisions_before_encoding(self):
+        left = self.source("left/video.mp4")
+        right = self.source("right/video.mp4")
+        with (
+            patch.object(vt, "probe", return_value=metadata()),
+            patch.object(vt.subprocess, "run", side_effect=AssertionError("no encoding")),
+            self.assertLogs(vt.LOGGER, level="ERROR") as logs,
+        ):
+            self.assertEqual(self.direct_cli(left, right), 1)
+        self.assertIn(str(left), logs.output[0])
+        self.assertIn(str(right), logs.output[0])
+        self.assertFalse(self.output.exists())
+
+    def test_direct_rejects_output_file_and_folder_collision(self):
+        first = self.source("first/video.mp4")
+        second = self.source("second/video.mp4.av1.mkv/clip.mp4")
+        with (
+            patch.object(vt, "probe", return_value=metadata()),
+            patch.object(vt.subprocess, "run", side_effect=AssertionError("no encoding")),
+            self.assertLogs(vt.LOGGER, level="ERROR") as logs,
+        ):
+            self.assertEqual(self.direct_cli(first, self.root / "second"), 1)
+        self.assertIn(str(first), logs.output[0])
+        self.assertIn(str(second), logs.output[0])
+        self.assertFalse(self.output.exists())
+
+    def test_direct_only_non_video_inputs_succeeds_without_an_encoder(self):
+        notes = self.source("notes.txt")
+        with (
+            patch.object(vt, "probe", side_effect=AssertionError("no supported inputs")),
+            patch.object(vt.subprocess, "run", side_effect=AssertionError("no encoding")),
+            self.assertLogs(vt.LOGGER, level="WARNING") as logs,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(self.direct_cli(notes), 0)
+        self.assertIn(str(notes), logs.output[0])
+        self.assertFalse(self.output.exists())
+
+    def test_direct_reports_bad_paths_and_probe_errors_and_previews_valid_files(self):
+        missing = self.root / "missing.mp4"
+        corrupt = self.source("corrupt.mp4")
+        valid = self.source("valid.mp4")
+        output = io.StringIO()
+        with (
+            patch.object(vt, "probe", side_effect=[ValueError("invalid media"), metadata()]),
+            self.assertLogs(vt.LOGGER, level="WARNING") as logs,
+            redirect_stdout(output),
+        ):
+            self.assertEqual(self.direct_cli(missing, corrupt, valid, options=("--dry-run",)), 1)
+        self.assertIn(str(missing), "\n".join(logs.output))
+        self.assertIn("invalid media", "\n".join(logs.output))
+        self.assertIn(f"{valid} -> {self.output / 'valid.mp4.av1.mkv'}", output.getvalue())
+
+    def test_direct_delete_only_after_success_and_saves_no_queue(self):
+        failed = self.source("failed.mp4")
+        no_saving = self.source("large_output.mp4")
+        successful = self.source("successful.mp4")
+
+        def ffmpeg(cmd, **kwargs):
+            if str(failed) in cmd:
+                raise OSError("encoder failed")
+            if str(no_saving) in cmd:
+                Path(cmd[-1]).write_bytes(no_saving.read_bytes())
+                return subprocess.CompletedProcess(cmd, 0)
+            fake_ffmpeg(cmd, **kwargs)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with (
+            patch.object(vt.subprocess, "run", side_effect=ffmpeg),
+            patch.object(vt, "probe", side_effect=[metadata()] * 3 + [metadata("av1")] * 2),
+            patch.object(vt, "save_queue", side_effect=AssertionError("no queue")),
+            self.assertLogs(vt.LOGGER, level="ERROR"),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(
+                self.direct_cli(failed, no_saving, successful, options=("--delete-original",)), 1
+            )
+        self.assertTrue(failed.exists())
+        self.assertTrue(no_saving.exists())
+        self.assertFalse(successful.exists())
+        self.assertEqual(
+            sorted(path.name for path in self.output.iterdir()),
+            ["_logs", "successful.mp4.av1.mkv"],
+        )
 
     def test_recursive_scan_excludes_outputs_and_handles_spaces(self):
         self.source("nested/a ü.MP4")

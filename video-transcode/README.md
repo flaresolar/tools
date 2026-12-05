@@ -1,8 +1,9 @@
 # GPU video transcoding for Windows and Linux
 
-A standalone Python 3.10+ script with no Python package dependencies. Recursively
-inspect a folder, review an editable JSON queue, then encode videos sequentially
-with NVIDIA NVENC. AV1 is the default; HEVC is available for playback compatibility.
+A standalone Python 3.10+ script with no Python package dependencies. Encode
+videos sequentially with NVIDIA NVENC, either from files and folders you specify
+directly or from an editable JSON queue. AV1 is the default. HEVC is available
+for playback compatibility.
 Encoding uses the GPU; decoding uses the CPU to accommodate more input formats.
 AMD and Intel GPUs are not supported by this version.
 
@@ -42,6 +43,44 @@ ffprobe -version
 nvidia-smi
 ffmpeg -h encoder=av1_nvenc
 ```
+
+## Transcode files and folders directly
+
+Pass a single video, several videos, folders, or a mix. Start with `--dry-run` to
+verify the inputs and preview the commands.
+
+```bash
+python3 video_transcode.py transcode "movie.mp4" --output "compressed" --dry-run
+python3 video_transcode.py transcode "clip 1.mp4" "clip 2.mov" "More videos" --output "compressed" --codec hevc --quality 28
+```
+
+On Windows use `py -3` in place of `python3`. Explicit files go directly under
+`--output`. Folder inputs are searched recursively, and their subfolders are
+preserved relative to each supplied folder. For example, `More videos/Season 1/episode.mp4`
+becomes `compressed/Season 1/episode.mp4.hevc.mkv` in the second command.
+The first occurrence of a source determines its output location. If two eligible
+sources map to the same destination, the batch reports both and exits before encoding.
+
+You can use the source folder as `--output` to write suffixed files beside the
+originals. Folder discovery excludes a nested output folder, generated `.av1.mkv`
+and `.hevc.mkv` files and their sidecars and logs, temporary encode folders, and
+the target's `_logs` directory. Existing outputs are skipped.
+
+The command warns about unsupported extensions, media without a video stream
+other than cover art, and other skipped inputs. Missing files, access errors, and failed probes
+are reported as errors. The remaining eligible files still run, and the command
+returns `1` if any input failed and the batch otherwise completed normally.
+
+Direct mode uses the same quality controls, file and runtime limits, and output
+validation as `run`. The runtime budget starts after input verification and the
+GPU check. Dry runs require FFprobe and leave the filesystem untouched.
+Originals are kept by default. `--delete-original` permanently deletes an original
+only after the smaller output has passed the same validation and full decode checks
+as a queued run. `--delete-nfo` applies the same sidecar deletion rules.
+
+Direct mode prints statistics for the current batch and writes attempt logs in
+`--output/_logs`. It creates no queue or saved statistics history. Run
+`python3 video_transcode.py transcode --help` for all options.
 
 ## Scan, review, run
 

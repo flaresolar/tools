@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-# Purpose: recursively queue videos, then transcode selected entries using NVIDIA NVENC.
-# Usage: python video_transcode.py scan INPUT OUTPUT --queue queue.json
+# Purpose: transcode videos with NVIDIA NVENC from paths or an editable JSON queue.
+# Usage: python video_transcode.py transcode INPUT [INPUT ...] --output OUTPUT --dry-run
+#        python video_transcode.py transcode movie.mp4 "more videos" --output OUTPUT --quality 28
+#        python video_transcode.py scan INPUT OUTPUT --queue queue.json
 #        python video_transcode.py run --help
 #        python video_transcode.py run queue.json --dry-run
 #        python video_transcode.py run queue.json --quality 28
@@ -12,9 +14,9 @@
 #        python video_transcode.py run queue.json --max-runtime 35m --stop-current
 #        python video_transcode.py stats queue.json
 # Requires: Python 3.10+; encoding needs ffmpeg/ffprobe and NVIDIA NVENC GPU/driver.
-# Inputs/outputs: folder paths -> editable JSON queue -> MKV videos and _logs/ logs.
+# Inputs/outputs: file/folder paths or JSON queue -> MKV videos and _logs/ logs.
 # Side effects: writes outputs, temporary files and logs. Empty destination folders
-# created for an attempt are cleaned up, and old logs are moved under OUTPUT/_logs/.
+# created for an attempt are cleaned up. Queued runs also move old logs under OUTPUT/_logs/.
 # Diagnostics go to stderr and per-file logs. Reports and dry-run commands use stdout.
 # Rescans update matching queues and keep history for unchanged or missing sources.
 # Runs save reduction statistics and no-size-saving/missing statuses in the queue.
@@ -43,7 +45,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
-from stat import S_ISREG
+from stat import S_ISDIR, S_ISLNK, S_ISREG
 
 EXTENSIONS = {
     ".mp4",
@@ -146,6 +148,41 @@ def walk_error(error):
     raise error
 
 
+def walk_files(root, output, *, onerror=walk_error, direct=False):
+    for folder, dirs, names in os.walk(root, onerror=onerror):
+        base = Path(folder)
+        children = sorted(dirs)
+        dirs.clear()
+        for name in children:
+            child = base / name
+            if child.is_symlink():
+                if direct:
+                    LOGGER.warning("Skipped %s: symbolic link", child)
+                continue
+            if child.resolve() == output:
+                continue
+            if direct and (child == output / "_logs" or name.startswith(".transcode-")):
+                continue
+            dirs.append(name)
+        for name in sorted(names):
+            yield base / name
+
+
+def inspect_video(source, row, stat, *, direct=False):
+    LOGGER.info("Inspecting %s", source if direct else row["source"])
+    info = probe(source)
+    videos = [stream for stream in info.get("streams", []) if stream.get("codec_type") == "video"]
+    reason = skip_reason(info)
+    if direct and not any(not video.get("disposition", {}).get("attached_pic") for video in videos):
+        reason = "no video stream (cover art does not count)"
+    row.update(bytes=stat.st_size, mtime_ns=stat.st_mtime_ns)
+    row["codec"] = videos[0].get("codec_name") if videos else None
+    if reason:
+        row.update(status="skip", reason=reason)
+    else:
+        row.update(status="ready", duration=duration(info))
+
+
 def scan(root, output, codec, *, existing=None):
     root, output = root.resolve(), output.resolve()
     if not root.is_dir():
@@ -178,70 +215,127 @@ def scan(root, output, codec, *, existing=None):
             files[name] = row
 
     unseen = set(files)
-    # Prune the output subtree and symlinks so reruns never queue generated videos.
-    for folder, dirs, names in os.walk(root, onerror=walk_error):
-        base = Path(folder)
-        dirs[:] = sorted(
-            d for d in dirs if not (base / d).is_symlink() and (base / d).resolve() != output
-        )
-        for name in sorted(names):
-            source = base / name
-            if source.is_symlink() or source.suffix.lower() not in EXTENSIONS:
-                continue
-            relative = source.relative_to(root).as_posix()
-            unseen.discard(relative)
-            previous = files.get(relative)
-            row = {"source": relative, "status": "error"}
-            try:
-                stat = source.stat()
-                if previous and (previous.get("bytes"), previous.get("mtime_ns")) == (
-                    stat.st_size,
-                    stat.st_mtime_ns,
-                ):
-                    if previous["status"] in ("ready", "skip"):
-                        continue
-                    row = {**previous, **row}
-                    row.pop("reason", None)
-                LOGGER.info("Inspecting %s", relative)
-                info = probe(source)
-                reason = skip_reason(info)
-                row.update(
-                    bytes=stat.st_size,
-                    mtime_ns=stat.st_mtime_ns,
-                    codec=next(
-                        (
-                            s.get("codec_name")
-                            for s in info["streams"]
-                            if s.get("codec_type") == "video"
-                        ),
-                        None,
-                    ),
-                )
-                if reason:
-                    row.update(status="skip", reason=reason)
-                else:
-                    row.update(status="ready", duration=duration(info))
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                row["reason"] = str(error)
-                LOGGER.error("Could not inspect %s: %s", relative, error)
-            files[relative] = row
+    for source in walk_files(root, output):
+        if source.is_symlink() or source.suffix.lower() not in EXTENSIONS:
+            continue
+        relative = source.relative_to(root).as_posix()
+        unseen.discard(relative)
+        previous = files.get(relative)
+        row = {"source": relative, "status": "error"}
+        try:
+            stat = source.stat()
+            if previous and (previous.get("bytes"), previous.get("mtime_ns")) == (
+                stat.st_size,
+                stat.st_mtime_ns,
+            ):
+                if previous["status"] in ("ready", "skip"):
+                    continue
+                row = {**previous, **row}
+                row.pop("reason", None)
+            inspect_video(source, row, stat)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            row["reason"] = str(error)
+            LOGGER.error("Could not inspect %s: %s", relative, error)
+        files[relative] = row
     for relative in unseen:
         files[relative] = {**files[relative], "status": "missing", "reason": MISSING_SOURCE_REASON}
     return {**(existing or queue), "files": list(files.values())}
 
 
-def paths(queue, row, check_source=True):
-    root, output = Path(queue["input"]).resolve(), Path(queue["output"]).resolve()
+def direct_input_files(inputs, output, onerror):
+    generated = tuple(
+        f".{codec}.{suffix}" for codec in ENCODERS for suffix in ("mkv", "nfo", "log")
+    )
+    for path in inputs:
+        try:
+            mode = path.lstat().st_mode
+            if S_ISLNK(mode):
+                LOGGER.warning("Skipped %s: symbolic link", path)
+            elif S_ISDIR(mode):
+                root = path.resolve()
+                for source in walk_files(root, output, onerror=onerror, direct=True):
+                    if not source.name.lower().endswith(generated):
+                        yield source, source.relative_to(root)
+            else:
+                yield path.parent.resolve() / path.name, Path(path.name)
+        except (OSError, RuntimeError) as error:
+            onerror(error)
+
+
+def prepare_direct(inputs, output, codec):
+    output = output.resolve()
+    queue = {"version": 1, "output": str(output), "codec": codec, "files": []}
+    seen = set()
+    verified = []
+    failed = False
+
+    def report_walk_error(error):
+        nonlocal failed
+        failed = True
+        LOGGER.error("Could not read input: %s", error)
+
+    for source, relative in direct_input_files(inputs, output, report_walk_error):
+        if source in seen:
+            continue
+        seen.add(source)
+        row = {"source": relative.as_posix(), "status": "error"}
+        try:
+            stat = source.lstat()
+            if not S_ISREG(stat.st_mode):
+                LOGGER.warning("Skipped %s: not a regular file", source)
+                continue
+            if source.suffix.lower() not in EXTENSIONS:
+                LOGGER.warning("Skipped %s: unsupported video extension", source)
+                continue
+            inspect_video(source, row, stat, direct=True)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            failed = True
+            LOGGER.error("Could not inspect %s: %s", source, error)
+        else:
+            if row["status"] == "skip":
+                LOGGER.warning("Skipped %s: %s", source, row["reason"])
+            else:
+                verified.append((source, row))
+
+    direct_sources = {}
+    destinations = {}
+    for source, row in verified:
+        _, dest = paths(queue, row, check_source=False, direct_source=source)
+        if dest in destinations:
+            raise ValueError(f"Output collision at {dest}: {destinations[dest]} and {source}")
+        destinations[dest] = source
+        direct_sources[row["source"]] = source
+        queue["files"].append(row)
+    for dest, source in destinations.items():
+        for parent in dest.parents:
+            if parent in destinations:
+                raise ValueError(
+                    f"Output collision at {parent}: {destinations[parent]} and {source}"
+                )
+    return queue, direct_sources, failed
+
+
+def paths(queue, row, check_source=True, *, direct_source=None):
+    output = Path(queue["output"]).resolve()
     relative = Path(row["source"])
-    source = (root / relative).resolve()
+    if relative.anchor or ".." in relative.parts:
+        raise ValueError("Queue path is outside the input/output folders")
     dest = (output / relative.parent / f"{relative.name}.{queue['codec']}.mkv").resolve()
-    if root == output or relative.is_absolute() or ".." in relative.parts:
+    if not dest.is_relative_to(output):
         raise ValueError("Queue path is outside the input/output folders")
-    if not source.is_relative_to(root) or not dest.is_relative_to(output):
-        raise ValueError("Queue path is outside the input/output folders")
+    source = direct_source
+    if source is None:
+        root = Path(queue["input"]).resolve()
+        source = (root / relative).resolve()
+        if root == output or not source.is_relative_to(root):
+            raise ValueError("Queue path is outside the input/output folders")
     if check_source:
-        stat = source.stat()
+        stat = source.stat() if direct_source is None else source.lstat()
+        if direct_source is not None and (not S_ISREG(stat.st_mode) or source.resolve() != source):
+            raise ValueError(f"Source path changed since verification: {source}")
         if stat.st_size != row["bytes"] or stat.st_mtime_ns != row["mtime_ns"]:
+            if direct_source is not None:
+                raise ValueError(f"Source changed since verification: {source}")
             raise ValueError(f"Source changed since scan; scan again: {source}")
     return source, dest
 
@@ -749,6 +843,7 @@ def run(
     stop_current=False,
     *,
     delete_nfo=False,
+    direct_sources=None,
 ):
     completed = []
     deadline = time.monotonic() + max_runtime if max_runtime is not None else None
@@ -764,6 +859,7 @@ def run(
             deadline,
             stop_current,
             delete_nfo=delete_nfo,
+            direct_sources=direct_sources,
         )
     except RuntimeLimitExceeded:
         LOGGER.log(
@@ -772,8 +868,11 @@ def run(
         )
         return 124 if stop_current else 0
     finally:
-        print_stats(completed, label="This run", show_files=False)
-        print_stats(queue.get("files", []), label="Overall queue")
+        if direct_sources is None:
+            print_stats(completed, label="This run", show_files=False)
+            print_stats(queue.get("files", []), label="Overall queue")
+        else:
+            print_stats(queue["files"], label="This run")
 
 
 def is_encode_candidate(row, quality):
@@ -798,20 +897,23 @@ def process_queue(
     stop_current=False,
     *,
     delete_nfo=False,
+    direct_sources=None,
 ):
     if queue.get("version") != 1 or queue.get("codec") not in ENCODERS:
         raise ValueError("Unsupported queue version or codec")
-    try:
-        missing = mark_missing_sources(queue, dry_run, queue_path, deadline=deadline)
-    except (OSError, ValueError) as error:
-        LOGGER.error("Could not check or save missing sources. Stopping batch: %s", error)
-        return 1
-    if not dry_run:
+    missing = set()
+    if direct_sources is None:
         try:
-            relocate_logs(queue, deadline=deadline)
+            missing = mark_missing_sources(queue, dry_run, queue_path, deadline=deadline)
         except (OSError, ValueError) as error:
-            LOGGER.error("Could not move old logs. Stopping batch: %s", error)
+            LOGGER.error("Could not check or save missing sources. Stopping batch: %s", error)
             return 1
+        if not dry_run:
+            try:
+                relocate_logs(queue, deadline=deadline)
+            except (OSError, ValueError) as error:
+                LOGGER.error("Could not move old logs. Stopping batch: %s", error)
+                return 1
     failures = 0
     attempted = 0
     for row in queue["files"]:
@@ -824,13 +926,16 @@ def process_queue(
             break
         if row["source"] in missing or not is_encode_candidate(row, quality):
             continue
+        path_options = {}
+        if direct_sources is not None:
+            path_options["direct_source"] = direct_sources[row["source"]]
         log_path = None
         try:
-            source, dest = paths(queue, row, check_source=False)
+            source, dest = paths(queue, row, check_source=False, **path_options)
             if dest.exists():
                 LOGGER.info("Output exists, skipped: %s", row["source"])
                 continue
-            source, dest = paths(queue, row)
+            source, dest = paths(queue, row, **path_options)
             # Path checks on network drives can consume the remaining time budget.
             if not stop_current and deadline is not None and time.monotonic() >= deadline:
                 LOGGER.info("Maximum runtime reached. No further files will be started.")
@@ -908,6 +1013,62 @@ def runtime_seconds(value):
     raise argparse.ArgumentTypeError("use a positive duration such as 8h, 35m, or 90s")
 
 
+def add_batch_options(parser, *, queued):
+    parser.add_argument("--dry-run", action="store_true", help="verify inputs and preview encodes")
+    parser.add_argument(
+        "--max-runtime",
+        type=runtime_seconds,
+        metavar="DURATION",
+        help="stop starting files after this duration, e.g. 8h or 35m; finish current file",
+    )
+    parser.add_argument(
+        "--stop-current",
+        action="store_true",
+        help="interrupt the current encode/validation when --max-runtime is reached",
+    )
+    parser.add_argument(
+        "--delete-original",
+        action="store_true",
+        help=(
+            "permanently delete source after a smaller output is validated and saved, "
+            "move its .nfo sidecar, and remove the source folder if empty"
+        ),
+    )
+    parser.add_argument(
+        "--delete-nfo",
+        action="store_true",
+        help="permanently delete the associated .nfo file instead of saving it with the output",
+    )
+    quality_help = (
+        "NVENC constant quality (CQ) target (default: %(default)s). "
+        "0 lets the encoder choose automatically. For 1-51, lower values preserve more "
+        "detail and usually produce larger files. Try 24 for more detail or 32 for smaller files."
+    )
+    if queued:
+        quality_help += (
+            " A higher explicit CQ retries entries skipped for no size saving at a lower CQ."
+        )
+    parser.add_argument(
+        "--quality",
+        type=int,
+        default=28,
+        choices=range(0, 52),
+        metavar="0-51",
+        help=quality_help,
+    )
+    parser.add_argument(
+        "--limit",
+        type=positive_int,
+        metavar="N",
+        help="attempt at most N encodes; skipped/existing outputs do not count (default: unlimited)",
+    )
+
+
+def require_tool(tool):
+    if not shutil.which(tool):
+        raise ValueError(f"{tool} is missing from PATH; see README.md for installation")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__ or "Scan and GPU-transcode videos; originals are kept by default."
@@ -922,56 +1083,20 @@ def main():
     scan_parser.add_argument("--codec", choices=ENCODERS, default="av1")
     run_parser = sub.add_parser("run", help="encode eligible queue entries; NVIDIA GPU required")
     run_parser.add_argument("queue", type=Path)
-    run_parser.add_argument("--dry-run", action="store_true")
-    run_parser.add_argument(
-        "--max-runtime",
-        type=runtime_seconds,
-        metavar="DURATION",
-        help="stop starting files after this duration, e.g. 8h or 35m; finish current file",
+    add_batch_options(run_parser, queued=True)
+    direct_parser = sub.add_parser("transcode", help="encode files or folders without a JSON queue")
+    direct_parser.add_argument("inputs", metavar="INPUT", nargs="+", type=Path)
+    direct_parser.add_argument("--output", required=True, type=Path, help="target folder")
+    direct_parser.add_argument(
+        "--codec", choices=ENCODERS, default="av1", help="output codec (default: %(default)s)"
     )
-    run_parser.add_argument(
-        "--stop-current",
-        action="store_true",
-        help="interrupt the current encode/validation when --max-runtime is reached",
-    )
-    run_parser.add_argument(
-        "--delete-original",
-        action="store_true",
-        help=(
-            "permanently delete source after a smaller output is validated and saved, "
-            "move its .nfo sidecar, and remove the source folder if empty"
-        ),
-    )
-    run_parser.add_argument(
-        "--delete-nfo",
-        action="store_true",
-        help="permanently delete the associated .nfo file instead of saving it with the output",
-    )
-    run_parser.add_argument(
-        "--quality",
-        type=int,
-        default=28,
-        choices=range(0, 52),
-        metavar="0-51",
-        help=(
-            "NVENC constant quality (CQ) target (default: %(default)s). "
-            "0 lets the encoder choose automatically. For 1-51, lower values preserve more "
-            "detail and usually produce larger files. Try 24 for more detail or 32 for smaller "
-            "files. A higher explicit CQ retries entries skipped for no size saving at a lower CQ."
-        ),
-    )
-    run_parser.add_argument(
-        "--limit",
-        type=positive_int,
-        metavar="N",
-        help="attempt at most N encodes; skipped/existing outputs do not count (default: unlimited)",
-    )
+    add_batch_options(direct_parser, queued=False)
     stats_parser = sub.add_parser(
         "stats", help="print saved per-file and overall compression statistics"
     )
     stats_parser.add_argument("queue", type=Path)
     args = parser.parse_args()
-    if args.action == "run" and args.stop_current and args.max_runtime is None:
+    if args.action in ("run", "transcode") and args.stop_current and args.max_runtime is None:
         parser.error("--stop-current requires --max-runtime")
     try:
         if args.action == "stats":
@@ -981,19 +1106,26 @@ def main():
                 raise ValueError("Unsupported queue version")
             print_stats(queue["files"])
             return 0
-        required = ["ffprobe"]
+        require_tool("ffprobe")
         if args.action == "run" and not args.dry_run:
-            required.append("ffmpeg")
-        for tool in required:
-            if not shutil.which(tool):
-                raise ValueError(f"{tool} is missing from PATH; see README.md for installation")
+            require_tool("ffmpeg")
         if args.action == "scan":
             queue = scan_to_queue(args.queue, args.input, args.output, args.codec)
             print(f"Queue: {args.queue}; {dict(Counter(r['status'] for r in queue['files']))}")
             return int(any(r["status"] == "error" for r in queue["files"]))
-        with args.queue.open(encoding="utf-8") as handle:
-            queue = json.load(handle)
-        if not args.dry_run:
+        direct_options = {}
+        inspection_failed = False
+        if args.action == "transcode":
+            queue, direct_sources, inspection_failed = prepare_direct(
+                args.inputs, args.output, args.codec
+            )
+            direct_options["direct_sources"] = direct_sources
+            if direct_sources and not args.dry_run:
+                require_tool("ffmpeg")
+        else:
+            with args.queue.open(encoding="utf-8") as handle:
+                queue = json.load(handle)
+        if not args.dry_run and (args.action == "run" or queue["files"]):
             encoder = ENCODERS[queue["codec"]]
             check = subprocess.run(
                 [
@@ -1026,17 +1158,19 @@ def main():
                     f"GPU encoder {encoder} is unavailable. Check your NVIDIA GPU/driver "
                     f"and FFmpeg build. No CPU fallback.\n{check.stderr}"
                 )
-        return run(
+        result = run(
             queue,
             args.quality,
             args.dry_run,
             limit=args.limit,
             delete_original=args.delete_original,
-            queue_path=args.queue,
+            queue_path=getattr(args, "queue", None),
             max_runtime=args.max_runtime,
             stop_current=args.stop_current,
             delete_nfo=args.delete_nfo,
+            **direct_options,
         )
+        return result or int(inspection_failed)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         LOGGER.error("%s", error)
         return 1
