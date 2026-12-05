@@ -418,6 +418,7 @@ class WorkflowTests(unittest.TestCase):
             True,
             limit=5,
             delete_original=False,
+            delete_nfo=False,
             queue_path=queue_file,
             max_runtime=None,
             stop_current=False,
@@ -442,21 +443,167 @@ class WorkflowTests(unittest.TestCase):
         # A queue can be resumed even though its completed source no longer exists.
         self.assertEqual(vt.run(queue, 28, False, delete_original=True), 0)
 
-    def test_delete_original_removes_folder_with_one_nfo(self):
+    def test_delete_original_updates_and_moves_nfo(self):
         source = self.source("nested/deep/movie.mp4")
-        source.with_suffix(".NFO").touch()
+        source.with_suffix(".NFO").write_text(
+            "<movie><title>Keep this title</title><filename>movie.mp4</filename>"
+            "<fileinfo><streamdetails><video><codec>h264</codec><width>640</width>"
+            "</video><audio><codec>aac</codec></audio></streamdetails></fileinfo></movie>",
+            encoding="utf-8",
+        )
+        queue = self.queue()
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg),
+            patch.object(vt, "probe", return_value=metadata("av1", width=1280, height=720)),
+        ):
+            self.assertEqual(vt.run(queue, 28, False, delete_original=True), 0)
+        self.assertFalse(source.parent.exists())
+        self.assertTrue(source.parent.parent.is_dir())
+        sidecar = (self.output / "nested/deep/movie.mp4.av1.nfo").read_text(encoding="utf-8")
+        for field in (
+            "<title>Keep this title</title>",
+            "<filename>movie.mp4.av1.mkv</filename>",
+            "<codec>av1</codec>",
+            "<width>1280</width>",
+            "<height>720</height>",
+            "<durationinseconds>10</durationinseconds>",
+            "<audio><codec>aac</codec></audio>",
+        ):
+            self.assertIn(field, sidecar)
+        log = next(self.output.rglob("*.log"))
+        entries = log.read_text(encoding="utf-8")
+        self.assertIn("Moved NFO sidecar", entries)
+        self.assertIn("Deleted source folder", entries)
+
+    def test_default_copies_plain_text_nfo_when_video_is_kept(self):
+        source = self.source()
+        sidecar = source.with_name("release.nfo")
+        content = b"Plain-text release metadata\xff\n"
+        sidecar.write_bytes(content)
+        queue = self.queue()
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+        ):
+            self.assertEqual(vt.run(queue, 28, False), 0)
+        self.assertTrue(source.is_file())
+        self.assertEqual(sidecar.read_bytes(), content)
+        self.assertEqual((self.output / "nested/movie name.mp4.av1.nfo").read_bytes(), content)
+
+    def test_delete_nfo_flag_discards_sidecar_and_removes_empty_folder(self):
+        source = self.source()
+        source.with_name("release.nfo").touch()
+        queue = self.queue()
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+        ):
+            self.assertEqual(vt.run(queue, 28, False, delete_original=True, delete_nfo=True), 0)
+        self.assertFalse(source.parent.exists())
+        self.assertFalse(list(self.output.rglob("*.nfo")))
+        log = next(self.output.rglob("*.log"))
+        self.assertIn("Deleted NFO sidecar", log.read_text(encoding="utf-8"))
+
+    def test_delete_nfo_can_keep_the_original_video(self):
+        source = self.source()
+        sidecar = source.with_suffix(".nfo")
+        sidecar.touch()
+        queue = self.queue()
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+        ):
+            self.assertEqual(vt.run(queue, 28, False, delete_nfo=True), 0)
+        self.assertTrue(source.is_file())
+        self.assertFalse(sidecar.exists())
+        self.assertFalse(list(self.output.rglob("*.nfo")))
+
+    def test_delete_nfo_leaves_active_queue_with_nfo_extension(self):
+        source = self.source()
+        queue_path = source.with_suffix(".nfo")
+        queue = self.queue()
+        vt.save_queue(queue_path, queue)
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+        ):
+            self.assertEqual(
+                vt.run(
+                    queue, 28, False, delete_original=True, delete_nfo=True, queue_path=queue_path
+                ),
+                0,
+            )
+        self.assertFalse(source.exists())
+        saved = json.loads(queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["files"][0]["output_bytes"], 7)
+
+    def test_nfo_with_dtd_is_preserved_without_rewriting(self):
+        source = self.source()
+        nfo = source.with_suffix(".nfo")
+        original = b'<!DOCTYPE movie [<!ENTITY label "test">]><movie><title>&label;</title></movie>'
+        nfo.write_bytes(original)
         queue = self.queue()
         with (
             patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg),
             patch.object(vt, "probe", return_value=metadata("av1")),
         ):
             self.assertEqual(vt.run(queue, 28, False, delete_original=True), 0)
-        self.assertFalse(source.parent.exists())
-        self.assertTrue(source.parent.parent.is_dir())
-        log = next(self.output.rglob("*.log"))
-        entries = log.read_text(encoding="utf-8")
-        self.assertIn("Deleted NFO sidecar", entries)
-        self.assertIn("Deleted source folder", entries)
+        self.assertFalse(nfo.exists())
+        self.assertEqual(next(self.output.rglob("*.nfo")).read_bytes(), original)
+
+    def test_shared_nfo_is_available_for_both_source_videos(self):
+        first = self.source("shared/movie.avi")
+        second = self.source("shared/movie.mp4")
+        sidecar = first.with_suffix(".nfo")
+        sidecar.write_bytes(b"shared metadata")
+        queue = self.queue()
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+        ):
+            self.assertEqual(vt.run(queue, 28, False, limit=1, delete_original=True), 0)
+            self.assertTrue(sidecar.exists())
+            self.assertTrue(second.exists())
+            self.assertEqual(vt.run(queue, 28, False, delete_original=True), 0)
+        self.assertFalse(sidecar.parent.exists())
+        self.assertEqual(
+            sorted(nfo.name for nfo in self.output.rglob("*.nfo")),
+            ["movie.avi.av1.nfo", "movie.mp4.av1.nfo"],
+        )
+
+    def test_nfo_publication_failure_keeps_sources_and_allows_retry(self):
+        source = self.source()
+        sidecar = source.with_suffix(".nfo")
+        sidecar.write_bytes(b"source metadata")
+        queue = self.queue()
+        _, dest = vt.paths(queue, queue["files"][0])
+        target = dest.with_suffix(".nfo")
+        publish = vt.publish
+
+        def competing_publish(temp, path):
+            if path == target:
+                target.write_bytes(b"existing destination metadata")
+            publish(temp, path)
+
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+            patch.object(vt, "publish", side_effect=competing_publish),
+        ):
+            self.assertEqual(vt.run(queue, 28, False, delete_original=True), 1)
+        self.assertTrue(source.is_file())
+        self.assertEqual(sidecar.read_bytes(), b"source metadata")
+        self.assertEqual(target.read_bytes(), b"existing destination metadata")
+        self.assertFalse(dest.exists())
+        target.unlink()
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+        ):
+            self.assertEqual(vt.run(queue, 28, False, delete_original=True), 0)
+        self.assertFalse(source.exists())
+        self.assertFalse(sidecar.exists())
+        self.assertEqual(target.read_bytes(), b"source metadata")
 
     def test_delete_original_can_remove_empty_input_folder(self):
         self.output = self.root.with_name("converted")
@@ -474,13 +621,12 @@ class WorkflowTests(unittest.TestCase):
         with_subtitle = self.source("subtitle/movie.mp4")
         with_two_nfos = self.source("two-nfos/movie.mp4")
         with_subfolder = self.source("subfolder/movie.mp4")
-        files = [
-            with_subtitle.with_suffix(".nfo"),
+        sidecars = [with_subtitle.with_suffix(".nfo"), with_two_nfos.with_suffix(".nfo")]
+        other_files = [
             with_subtitle.with_suffix(".srt"),
-            with_two_nfos.with_suffix(".nfo"),
             with_two_nfos.with_name("other.nfo"),
         ]
-        for entry in files:
+        for entry in [*sidecars, *other_files]:
             entry.touch()
         subfolder = with_subfolder.with_suffix(".nfo")
         subfolder.mkdir()
@@ -492,7 +638,9 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(vt.run(queue, 28, False, delete_original=True), 0)
         for source in (with_subtitle, with_two_nfos, with_subfolder):
             self.assertFalse(source.exists())
-        for entry in files:
+        for entry in sidecars:
+            self.assertFalse(entry.exists())
+        for entry in other_files:
             self.assertTrue(entry.is_file())
         self.assertTrue(subfolder.is_dir())
 
@@ -529,10 +677,15 @@ class WorkflowTests(unittest.TestCase):
         source = self.source()
         sidecar = source.with_suffix(".nfo")
         sidecar.touch()
-        with patch.object(vt, "encode_one") as encode:
-            self.assertEqual(vt.run(self.queue(), 28, True, delete_original=True), 0)
+        queue = self.queue()
+        output = io.StringIO()
+        with patch.object(vt, "encode_one") as encode, redirect_stdout(output):
+            self.assertEqual(vt.run(queue, 28, True, delete_original=True), 0)
+            self.assertEqual(vt.run(queue, 28, True, delete_original=True, delete_nfo=True), 0)
         self.assertTrue(source.exists())
         self.assertTrue(sidecar.is_file())
+        self.assertIn("Would move NFO sidecar", output.getvalue())
+        self.assertIn("Would delete NFO sidecar", output.getvalue())
         encode.assert_not_called()
 
     def test_delete_flag_keeps_source_when_output_exists(self):
@@ -548,6 +701,8 @@ class WorkflowTests(unittest.TestCase):
 
     def test_decode_failure_preserves_source(self):
         source = self.source()
+        sidecar = source.with_suffix(".nfo")
+        sidecar.touch()
 
         def fail_decode(cmd, **kwargs):
             if cmd[-1] == "-":
@@ -558,8 +713,11 @@ class WorkflowTests(unittest.TestCase):
             patch.object(vt.subprocess, "run", side_effect=fail_decode),
             patch.object(vt, "probe", return_value=metadata("av1")),
         ):
-            self.assertEqual(vt.run(self.queue(), 28, False, delete_original=True), 1)
+            self.assertEqual(
+                vt.run(self.queue(), 28, False, delete_original=True, delete_nfo=True), 1
+            )
         self.assertTrue(source.exists())
+        self.assertTrue(sidecar.is_file())
 
     def test_delete_flag_keeps_source_on_no_saving_or_invalid_output(self):
         source = self.source()
@@ -646,7 +804,14 @@ class WorkflowTests(unittest.TestCase):
             patch.object(
                 vt.sys,
                 "argv",
-                ["video_transcode.py", "run", str(queue_file), "--dry-run", "--delete-original"],
+                [
+                    "video_transcode.py",
+                    "run",
+                    str(queue_file),
+                    "--dry-run",
+                    "--delete-original",
+                    "--delete-nfo",
+                ],
             ),
             patch.object(vt.shutil, "which", return_value="ffprobe"),
             patch.object(vt, "run", return_value=0) as run,
@@ -658,6 +823,7 @@ class WorkflowTests(unittest.TestCase):
             True,
             limit=None,
             delete_original=True,
+            delete_nfo=True,
             queue_path=queue_file,
             max_runtime=None,
             stop_current=False,

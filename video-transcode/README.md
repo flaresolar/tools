@@ -217,13 +217,11 @@ Without `--delete-original`, originals are kept. With it, the script first requi
 a smaller output with the expected codec and duration, fully decodes its video and
 audio to check for errors, publishes it without overwriting, and flushes the saved
 file to disk. It then checks the source identity, size, and modification time again
-before deleting it. If the immediate source folder is empty or contains only one
-regular `.nfo` file (case-insensitive), the script removes the folder and any such
-sidecar. This can include the input root for a video directly inside it. Folders
-with any other entries and higher-level parent folders are kept. The extra decode
-adds processing time and does not assess visual quality. Deletion bypasses the
-Recycle Bin and Trash, so keep a backup if you may need the original quality or
-metadata.
+before deleting it. If the immediate source folder is empty after video and NFO
+handling, the script removes it. This can include the input root for a video
+directly inside it. The extra decode adds processing time and does not assess
+visual quality. Deletion bypasses the Recycle Bin and Trash, so keep a backup if
+you may need the original quality or metadata.
 
 Dry runs never delete files. Skipped/existing outputs, encoding/validation failures,
 and no-saving attempts keep their originals. An error flushing the output or
@@ -244,12 +242,41 @@ produce larger files. Try 24 for more detail or 32 for smaller files, then inspe
 a few outputs. The same CQ value can give different results in AV1 and HEVC.
 Run `python3 video_transcode.py run --help` to see the options.
 
+## NFO sidecars
+
+On a successful transcode, an associated `.nfo` is saved beside the new video as
+`movie.mp4.av1.nfo` for `movie.mp4.av1.mkv`. The script updates the video codec,
+duration, dimensions when available, and any existing file and path fields in
+standard movie, episode, and music-video XML. Other metadata is preserved.
+Plain-text NFOs and unsupported XML are copied byte for byte.
+[Kodi NFO naming and metadata fields](https://kodi.wiki/view/NFO_files/Movies)
+
+The script looks for a `.nfo` with the same basename as the source video, matching
+the extension case-insensitively. In a single-video folder it also recognizes
+`movie.nfo` or a lone NFO with no other files. Folder-level `tvshow.nfo` and
+`season.nfo` are excluded from the lone-file fallback. A sidecar shared by source
+videos with the same basename stays in the source folder while another still
+uses it.
+
+`--delete-original` moves the sidecar by removing the source copy after the
+updated copy has been saved. When the source video is kept, the script copies
+the sidecar and leaves the original in place. Use `--delete-nfo` to discard the
+associated NFO after a successful transcode. Combine the flags to delete both:
+
+```bash
+python3 video_transcode.py run queue.json --delete-original --delete-nfo
+```
+
+If the destination NFO already exists, the attempt fails without overwriting it.
+Resolve the conflict and rerun. Dry runs preview sidecar actions based on the
+files currently present. Each attempt records its NFO actions in the per-file log.
+
 ## Behavior, safety, and limits
 
 - Folder structure is retained: `nested/movie.mp4` becomes
   `nested/movie.mp4.av1.mkv`. The original extension stays in the filename to
   avoid collisions between similarly named inputs.
-- Input files are never overwritten; they are deleted only with `--delete-original`.
+- Input videos are never overwritten. Their deletion requires `--delete-original`.
   Existing outputs are skipped,
   without being revalidated; rerunning resumes remaining files. If an encode fails or
   produces an equal-size or larger file, newly created destination folders are removed

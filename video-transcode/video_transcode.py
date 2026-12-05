@@ -7,6 +7,7 @@
 #        python video_transcode.py run queue.json --quality 32  # retry no-saving skips at 28
 #        python video_transcode.py run queue.json --limit 5
 #        python video_transcode.py run queue.json --delete-original
+#        python video_transcode.py run queue.json --delete-original --delete-nfo
 #        python video_transcode.py run queue.json --max-runtime 8h
 #        python video_transcode.py run queue.json --max-runtime 35m --stop-current
 #        python video_transcode.py stats queue.json
@@ -18,7 +19,8 @@
 # Rescans update matching queues and keep history for unchanged or missing sources.
 # Runs save reduction statistics and no-size-saving/missing statuses in the queue.
 # --delete-original permanently deletes sources after a smaller validated output is saved.
-# It also removes a source's folder if empty or containing only one .nfo file.
+# It moves any matching .nfo sidecar and removes the source folder if empty.
+# Otherwise the sidecar is copied. --delete-nfo discards the sidecar instead.
 # Existing outputs are never replaced.
 # No required environment variables.
 # Limits: NVIDIA only; skips HEVC/AV1, HDR, and files with multiple video streams.
@@ -37,6 +39,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
@@ -338,24 +341,89 @@ def check_unchanged(source, before):
         after.st_size,
         after.st_mtime_ns,
     ):
-        raise ValueError("Source changed during encoding/validation; scan again")
+        raise ValueError(f"Source changed during encoding/validation; scan again: {source}")
+
+
+def find_nfo(source, queue_path):
+    entries = list(source.parent.iterdir())
+    if queue_path is not None and queue_path.suffix.lower() == ".nfo":
+        queue_path = queue_path.resolve()
+    sidecars = [
+        entry
+        for entry in entries
+        if entry.suffix.lower() == ".nfo"
+        and entry != queue_path
+        and not entry.is_symlink()
+        and entry.is_file()
+    ]
+    siblings = [
+        entry for entry in entries if entry != source and entry.suffix.lower() in EXTENSIONS
+    ]
+    name = source.with_suffix(".nfo")
+    matches = [entry for entry in sidecars if entry.with_suffix(".nfo") == name]
+    if len(matches) == 1:
+        return matches[0], any(entry.with_suffix(".nfo") == name for entry in siblings)
+    if matches:
+        LOGGER.warning("Multiple NFO files match %s. Leaving them in place.", source)
+    elif not siblings:
+        movies = [entry for entry in sidecars if entry.name.lower() == "movie.nfo"]
+        if len(movies) == 1:
+            return movies[0], False
+        if len(sidecars) == 1:
+            sidecar = sidecars[0]
+            if sidecar.name.lower() not in {"tvshow.nfo", "season.nfo"} and all(
+                entry.is_dir() for entry in entries if entry not in (source, sidecar)
+            ):
+                return sidecar, False
+    return None, False
+
+
+class NfoTreeBuilder(ET.TreeBuilder):
+    def doctype(self, name, public_id, system_id):
+        raise ET.ParseError("DTD declarations are unsupported in NFO metadata")
+
+
+def stage_nfo(source, staged, dest, video, seconds, log):
+    contents = source.read_bytes()
+    # This parser rejects DTDs before entities can expand.
+    parser = ET.XMLParser(target=NfoTreeBuilder(insert_comments=True, insert_pis=True))  # noqa: S314
+    try:
+        root = ET.fromstring(contents, parser=parser)  # noqa: S314
+    except (ET.ParseError, LookupError, ValueError):
+        root = None
+    if root is not None and root.tag in {"movie", "episodedetails", "musicvideo"}:
+        for tag, value in {
+            "filename": dest.name,
+            "filenameandpath": str(dest),
+            "path": str(dest.parent) + os.sep,
+            "basepath": str(dest.parent) + os.sep,
+        }.items():
+            field = root.find(tag)
+            if field is not None:
+                field.text = value
+        stream = root
+        for tag in ("fileinfo", "streamdetails", "video"):
+            child = stream.find(tag)
+            stream = ET.SubElement(stream, tag) if child is None else child
+        for tag, value in {
+            "codec": video["codec_name"],
+            "width": video.get("width"),
+            "height": video.get("height"),
+            "durationinseconds": round(seconds),
+        }.items():
+            if value is not None:
+                field = stream.find(tag)
+                if field is None:
+                    field = ET.SubElement(stream, tag)
+                field.text = str(value)
+        contents = ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
+    else:
+        log.info("Preserved NFO contents as supplied: %s", source)
+    staged.write_bytes(contents)
 
 
 def cleanup_source_folder(folder, log):
     try:
-        entries = list(folder.iterdir())
-        if entries:
-            if len(entries) != 1:
-                return
-            sidecar = entries[0]
-            if sidecar.suffix.lower() != ".nfo" or not S_ISREG(sidecar.lstat().st_mode):
-                return
-            try:
-                sidecar.unlink()
-            except FileNotFoundError:
-                pass
-            else:
-                log.info("Deleted NFO sidecar: %s", sidecar)
         folder.rmdir()
     except FileNotFoundError:
         return
@@ -431,6 +499,9 @@ def encode_one(
     delete_original=False,
     log_path=None,
     deadline=None,
+    *,
+    delete_nfo=False,
+    queue_path=None,
 ):
     before = source.stat()
     path = (
@@ -443,12 +514,20 @@ def encode_one(
             tempfile.TemporaryDirectory(prefix=".transcode-", dir=dest.parent) as folder,
         ):
             temp = Path(folder) / "video.mkv"
+            nfo, shared = find_nfo(source, queue_path)
+            nfo_before = nfo.lstat() if nfo is not None else None
+            if nfo_before is not None and not S_ISREG(nfo_before.st_mode):
+                raise ValueError(f"NFO sidecar changed during processing: {nfo}")
+            nfo_dest = dest.with_suffix(".nfo") if nfo is not None and not delete_nfo else None
+            if nfo_dest is not None and os.path.lexists(nfo_dest):
+                raise FileExistsError(f"Destination NFO already exists: {nfo_dest}")
             run_ffmpeg("encode", command(source, temp, codec, quality), log, stream, deadline)
             info = probe(temp, deadline=deadline)
             videos = [s for s in info["streams"] if s.get("codec_type") == "video"]
             if len(videos) != 1 or videos[0].get("codec_name") != codec:
                 raise ValueError("Output codec validation failed")
-            if abs(duration(info) - expected_duration) > max(2, expected_duration * 0.01):
+            seconds = duration(info)
+            if abs(seconds - expected_duration) > max(2, expected_duration * 0.01):
                 raise ValueError("Output duration differs from source")
             check_unchanged(source, before)
             output_bytes = temp.stat().st_size
@@ -482,20 +561,54 @@ def encode_one(
                     stream,
                     deadline,
                 )
+            if nfo_dest is not None:
+                staged = Path(folder) / "video.nfo"
+                stage_nfo(nfo, staged, dest, videos[0], seconds, log)
+                check_unchanged(nfo, nfo_before)
             remaining_time(deadline)
             publish(temp, dest)
+            if nfo_dest is not None:
+                dest_before = dest.lstat()
+                try:
+                    publish(staged, nfo_dest)
+                except BaseException:
+                    check_unchanged(dest, dest_before)
+                    dest.unlink()
+                    raise
+                log.info("Published NFO sidecar: %s", nfo_dest)
             log.info(
                 "Published output (%s -> %s)",
                 format_size(before.st_size),
                 format_size(output_bytes),
             )
+            remove_nfo = nfo is not None and (delete_original or delete_nfo) and not shared
             if delete_original:
                 with dest.open("r+b") as saved:
                     os.fsync(saved.fileno())
+                if nfo_dest is not None:
+                    with nfo_dest.open("r+b") as saved:
+                        os.fsync(saved.fileno())
+                if remove_nfo:
+                    check_unchanged(nfo, nfo_before)
                 check_unchanged(source, before)
                 source.unlink()
                 log.info("Deleted original: %s", source)
                 LOGGER.info("Deleted original: %s", source)
+            if shared and (delete_original or delete_nfo):
+                log.info("Kept NFO sidecar shared by multiple source videos: %s", nfo)
+                if delete_nfo:
+                    LOGGER.info("Kept NFO sidecar shared by multiple source videos: %s", nfo)
+            if remove_nfo:
+                if not delete_original:
+                    check_unchanged(source, before)
+                check_unchanged(nfo, nfo_before)
+                nfo.unlink()
+                if delete_nfo:
+                    log.info("Deleted NFO sidecar: %s", nfo)
+                    LOGGER.info("Deleted NFO sidecar: %s", nfo)
+                else:
+                    log.info("Moved NFO sidecar: %s -> %s", nfo, nfo_dest)
+            if delete_original:
                 cleanup_source_folder(source.parent, log)
             reduction_bytes = before.st_size - output_bytes
             return {
@@ -634,6 +747,8 @@ def run(
     queue_path=None,
     max_runtime=None,
     stop_current=False,
+    *,
+    delete_nfo=False,
 ):
     completed = []
     deadline = time.monotonic() + max_runtime if max_runtime is not None else None
@@ -648,6 +763,7 @@ def run(
             completed,
             deadline,
             stop_current,
+            delete_nfo=delete_nfo,
         )
     except RuntimeLimitExceeded:
         LOGGER.log(
@@ -680,6 +796,8 @@ def process_queue(
     completed,
     deadline=None,
     stop_current=False,
+    *,
+    delete_nfo=False,
 ):
     if queue.get("version") != 1 or queue.get("codec") not in ENCODERS:
         raise ValueError("Unsupported queue version or codec")
@@ -724,6 +842,13 @@ def process_queue(
                 print(format_command(cmd))
                 if delete_original:
                     print(f"Would delete original after successful validation: {source}")
+                nfo, shared = find_nfo(source, queue_path)
+                if nfo is not None:
+                    if delete_nfo and not shared:
+                        print(f"Would delete NFO sidecar: {nfo}")
+                    elif not delete_nfo:
+                        action = "move" if delete_original and not shared else "copy"
+                        print(f"Would {action} NFO sidecar: {nfo} -> {dest.with_suffix('.nfo')}")
             else:
                 log_path = log_path_for(queue, dest)
                 LOGGER.info("Transcoding %s", row["source"])
@@ -736,6 +861,8 @@ def process_queue(
                     delete_original=delete_original,
                     log_path=log_path,
                     deadline=deadline if stop_current else None,
+                    delete_nfo=delete_nfo,
+                    queue_path=queue_path,
                 )
                 if result == "no_size_saving":
                     row.update(status="skip", reason=f"{NO_SIZE_SAVING_PREFIX}{quality}")
@@ -812,8 +939,13 @@ def main():
         action="store_true",
         help=(
             "permanently delete source after a smaller output is validated and saved, "
-            "then remove its folder if empty or containing only one .nfo file"
+            "move its .nfo sidecar, and remove the source folder if empty"
         ),
+    )
+    run_parser.add_argument(
+        "--delete-nfo",
+        action="store_true",
+        help="permanently delete the associated .nfo file instead of saving it with the output",
     )
     run_parser.add_argument(
         "--quality",
@@ -903,6 +1035,7 @@ def main():
             queue_path=args.queue,
             max_runtime=args.max_runtime,
             stop_current=args.stop_current,
+            delete_nfo=args.delete_nfo,
         )
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         LOGGER.error("%s", error)
