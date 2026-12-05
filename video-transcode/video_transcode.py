@@ -15,6 +15,7 @@
 #        python video_transcode.py stats queue.json
 # Requires: Python 3.10+; encoding needs ffmpeg/ffprobe and NVIDIA NVENC GPU/driver.
 # Inputs/outputs: file/folder paths or JSON queue -> MKV videos and _logs/ logs.
+# Folder discovery considers files with supported video extensions only.
 # Side effects: writes outputs, temporary files and logs. Empty destination folders
 # created for an attempt are cleaned up. Queued runs also move old logs under OUTPUT/_logs/.
 # Bounded FFmpeg failure diagnostics go to stderr and per-file logs.
@@ -248,9 +249,7 @@ def scan(root, output, codec, *, existing=None):
 
 
 def direct_input_files(inputs, output, onerror, on_skip):
-    generated = tuple(
-        f".{codec}.{suffix}" for codec in ENCODERS for suffix in ("mkv", "nfo", "log")
-    )
+    generated = tuple(f".{codec}.mkv" for codec in ENCODERS)
     for path in inputs:
         try:
             mode = path.lstat().st_mode
@@ -259,7 +258,9 @@ def direct_input_files(inputs, output, onerror, on_skip):
             elif S_ISDIR(mode):
                 root = path.resolve()
                 for source in walk_files(root, output, onerror=onerror, on_skip=on_skip):
-                    if not source.name.lower().endswith(generated):
+                    if source.suffix.lower() in EXTENSIONS and not source.name.lower().endswith(
+                        generated
+                    ):
                         yield source, source.relative_to(root)
             else:
                 yield path.parent.resolve() / path.name, Path(path.name)

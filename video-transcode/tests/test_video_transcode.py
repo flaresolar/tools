@@ -67,6 +67,7 @@ class WorkflowTests(unittest.TestCase):
         explicit = self.source("another/movie name.MP4")
         nested = self.source("nested/show/episode.mp4")
         notes = self.source("nested/notes.txt")
+        sidecar = self.source("nested/show/episode.nfo")
         audio = self.source("nested/audio.mp4")
         cover = self.source("nested/cover.mp4")
         extra = self.source("nested/extra.mp4")
@@ -99,10 +100,12 @@ class WorkflowTests(unittest.TestCase):
             inspect.call_args_list,
             [call(path) for path in (explicit, audio, cover, extra, nested)],
         )
-        for path in (notes, audio, cover):
+        for path in (audio, cover):
             self.assertTrue(any(str(path) in item for item in logs.output))
+        for path in (notes, sidecar):
+            self.assertNotIn(str(path), "\n".join(logs.output))
         preview = output.getvalue()
-        self.assertIn("Transcoded: 0 | Skipped: 3 | Failed: 0 | Previewed: 2", preview)
+        self.assertIn("Transcoded: 0 | Skipped: 2 | Failed: 0 | Previewed: 2", preview)
         for name in ("movie name.MP4", "extra.mp4"):
             self.assertIn(f"-> {self.output / (name + '.hevc.mkv')}", preview)
         self.assertNotIn("episode.mp4", preview)
@@ -167,7 +170,7 @@ class WorkflowTests(unittest.TestCase):
             redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(self.direct_cli(notes), 0)
-        self.assertIn(str(notes), logs.output[0])
+        self.assertIn(f"Skipped {notes}: unsupported video extension", logs.output[0])
         self.assertFalse(self.output.exists())
 
     def test_direct_reports_bad_paths_and_probe_errors_and_previews_valid_files(self):

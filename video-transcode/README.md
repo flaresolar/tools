@@ -66,9 +66,12 @@ originals. Folder discovery excludes a nested output folder, generated `.av1.mkv
 and `.hevc.mkv` files and their sidecars and logs, temporary encode folders, and
 the target's `_logs` directory. Existing outputs are skipped.
 
-The command warns about unsupported extensions, media without a video stream
-other than cover art, and other skipped inputs. Missing files, access errors, and failed probes
-are reported as errors. The remaining eligible files still run, and the command
+Folder discovery only considers files with supported video extensions, so sidecars,
+artwork, and other files outside that list are omitted from the skip count. An
+explicit file argument with an unsupported extension still produces a warning.
+The command also warns about media without a video stream other than cover art
+and other skipped inputs. Missing files, access errors, and failed probes are
+reported as errors. The remaining eligible files still run, and the command
 returns `1` if any input failed and the batch otherwise completed normally.
 
 Direct mode uses the same quality controls, file and runtime limits, and output
