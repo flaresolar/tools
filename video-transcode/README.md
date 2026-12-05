@@ -217,16 +217,21 @@ Without `--delete-original`, originals are kept. With it, the script first requi
 a smaller output with the expected codec and duration, fully decodes its video and
 audio to check for errors, publishes it without overwriting, and flushes the saved
 file to disk. It then checks the source identity, size, and modification time again
-before deleting it. This extra decode adds processing time and does not assess
-visual quality. Deletion is permanent, bypassing the Recycle Bin/Trash; keep a
-backup if you may need the original quality or metadata.
+before deleting it. If the immediate source folder is empty or contains only one
+regular `.nfo` file (case-insensitive), the script removes the folder and any such
+sidecar. This can include the input root for a video directly inside it. Folders
+with any other entries and higher-level parent folders are kept. The extra decode
+adds processing time and does not assess visual quality. Deletion bypasses the
+Recycle Bin and Trash, so keep a backup if you may need the original quality or
+metadata.
 
 Dry runs never delete files. Skipped/existing outputs, encoding/validation failures,
 and no-saving attempts keep their originals. An error flushing the output or
-deleting the source is logged and returns a failure; an already published output
-is kept. Reruns skip existing outputs even when the original was deleted, and do
-not delete originals merely because an output already exists. Source folders
-must remain in place to resume the queue.
+deleting the source is logged and returns a failure. An already published output
+is kept. Folder cleanup errors are reported in the console and per-file log, and
+the transcode's savings are still recorded. Reruns skip existing outputs and
+missing sources. If cleanup removed the input root, recreate it before rescanning
+that path.
 
 For HEVC, add `--codec hevc` to the **scan** command. Use a new queue name when
 switching codecs. GPU encoding prioritizes speed and may compress
@@ -277,20 +282,27 @@ Run `python3 video_transcode.py run --help` to see the options.
   the queue and logs contain local filenames. No credentials or network services
   are used by the script.
 
-Each attempt appends FFmpeg diagnostics and any original deletion to
-`OUTPUT/_logs/<relative folder>/movie.mp4.av1.log`. The source folder structure
-is preserved under `_logs` so duplicate filenames have separate logs. On real
-runs, old logs beside outputs are moved into `_logs` for every entry referenced
-by the queue, including skipped/completed entries, before encoding begins.
-Other files are left alone. If both old and new log files exist, the batch stops
-with an error and keeps both; merge or rename them before retrying. Dry runs
-do not move or create logs. This layout applies to successes, failures, no-saving
-results, and deletion diagnostics. The console reports scans, current files,
-skips, failures, and deletions. A failed file does
-not stop the remaining queue. Exit codes: `0` completed (including skips/no saving),
-`1` errors, `2` invalid CLI arguments, `124` strict runtime cutoff, `130` interrupted.
-A scan with probe errors
-still saves the queue and returns `1`; inspect those entries before continuing.
+## Logs and diagnostics
+
+Console diagnostics go to stderr with `INFO`, `WARNING`, or `ERROR` levels.
+Statistics, scan summaries, and dry-run commands go to stdout. For a file that
+fails during an attempt, the console error includes the path to its diagnostic log.
+
+Each attempt appends to `OUTPUT/_logs/<relative folder>/movie.mp4.av1.log`.
+Entries include UTC timestamps, the FFmpeg commands, and the outcome. FFmpeg
+warnings and errors appear below the relevant command without progress counters.
+Retries append to the same log. The source folder structure keeps duplicate
+filenames in separate logs.
+
+Before encoding, real runs move old logs beside outputs into `_logs` for all
+queue entries, including skipped and completed entries. If the destination log
+already exists, the batch stops and keeps both logs. Merge or rename them before
+retrying. Dry runs do not move or create logs.
+
+A failed file does not stop the remaining queue. A scan with probe errors still
+saves the queue. Inspect the error entries before continuing. Exit codes are `0`
+for completion (including skips and no saving), `1` for errors, `2` for invalid
+CLI arguments, `124` for strict runtime cutoff, and `130` for interruption.
 
 ## Development and verification
 

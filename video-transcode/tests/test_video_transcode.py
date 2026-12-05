@@ -6,7 +6,7 @@ import json
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -122,15 +122,17 @@ class WorkflowTests(unittest.TestCase):
             (json.dumps(queue), ["--codec", "hevc"], "same input, output, and codec"),
             (json.dumps({**queue, "version": 2}), [], "Unsupported queue version"),
             (json.dumps({**queue, "files": [None]}), [], "Invalid queue entry"),
-            ("{", [], "Error:"),
+            ("{", [], "Expecting property name"),
         ):
             with self.subTest(content=content, options=options):
                 queue_path.write_text(content, encoding="utf-8")
-                stderr = io.StringIO()
-                with patch.object(vt, "probe") as probe, redirect_stderr(stderr):
+                with (
+                    patch.object(vt, "probe") as probe,
+                    self.assertLogs(vt.__name__, "ERROR") as log,
+                ):
                     self.assertEqual(self.scan_cli(queue_path, *options), 1)
                 probe.assert_not_called()
-                self.assertIn(message, stderr.getvalue())
+                self.assertIn(message, log.records[0].getMessage())
                 self.assertEqual(queue_path.read_text(encoding="utf-8"), content)
 
     def test_scan_does_not_overwrite_queue_changed_during_probe(self):
@@ -145,10 +147,12 @@ class WorkflowTests(unittest.TestCase):
             vt.save_queue(queue_path, queue)
             return metadata()
 
-        stderr = io.StringIO()
-        with patch.object(vt, "probe", side_effect=edit_queue), redirect_stderr(stderr):
+        with (
+            patch.object(vt, "probe", side_effect=edit_queue),
+            self.assertLogs(vt.__name__, "ERROR") as log,
+        ):
             self.assertEqual(self.scan_cli(queue_path), 1)
-        self.assertIn("Queue changed during scan", stderr.getvalue())
+        self.assertIn("Queue changed during scan", log.records[0].getMessage())
         self.assertEqual(json.loads(queue_path.read_text(encoding="utf-8")), queue)
 
     def test_scan_save_failure_preserves_existing_queue(self):
@@ -156,14 +160,13 @@ class WorkflowTests(unittest.TestCase):
         queue_path = Path(self.temp.name) / "queue.json"
         original = json.dumps(self.queue())
         queue_path.write_text(original, encoding="utf-8")
-        stderr = io.StringIO()
         with (
             patch.object(vt.os, "replace", side_effect=OSError("disk full")),
             patch.object(vt, "probe", return_value=metadata()),
-            redirect_stderr(stderr),
+            self.assertLogs(vt.__name__, "ERROR") as log,
         ):
             self.assertEqual(self.scan_cli(queue_path), 1)
-        self.assertIn("disk full", stderr.getvalue())
+        self.assertIn("disk full", log.records[0].getMessage())
         self.assertEqual(queue_path.read_text(encoding="utf-8"), original)
         self.assertFalse(list(queue_path.parent.glob("*.tmp")))
 
@@ -192,6 +195,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("a b.mp4", cmd)
         self.assertNotIn("libsvtav1", cmd)
         self.assertIn("-n", cmd)
+        self.assertIn("-nostats", cmd)
+        self.assertEqual(cmd[cmd.index("-loglevel") + 1], "warning")
 
     def test_path_escape_and_modified_source_rejected(self):
         source = self.source()
@@ -427,6 +432,7 @@ class WorkflowTests(unittest.TestCase):
         ):
             self.assertEqual(vt.run(queue, 28, False, delete_original=True), 0)
         self.assertFalse(source.exists())
+        self.assertFalse(source.parent.exists())
         self.assertEqual(queue["files"][0]["reduction_gb"], 0.000000593)
         self.assertEqual(queue["files"][0]["reduction_percent"], 98.83)
         self.assertEqual(len(list(self.output.rglob("*.mkv"))), 1)
@@ -436,11 +442,97 @@ class WorkflowTests(unittest.TestCase):
         # A queue can be resumed even though its completed source no longer exists.
         self.assertEqual(vt.run(queue, 28, False, delete_original=True), 0)
 
+    def test_delete_original_removes_folder_with_one_nfo(self):
+        source = self.source("nested/deep/movie.mp4")
+        source.with_suffix(".NFO").touch()
+        queue = self.queue()
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+        ):
+            self.assertEqual(vt.run(queue, 28, False, delete_original=True), 0)
+        self.assertFalse(source.parent.exists())
+        self.assertTrue(source.parent.parent.is_dir())
+        log = next(self.output.rglob("*.log"))
+        entries = log.read_text(encoding="utf-8")
+        self.assertIn("Deleted NFO sidecar", entries)
+        self.assertIn("Deleted source folder", entries)
+
+    def test_delete_original_can_remove_empty_input_folder(self):
+        self.output = self.root.with_name("converted")
+        self.source("movie.mp4")
+        queue = self.queue()
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+        ):
+            self.assertEqual(vt.run(queue, 28, False, delete_original=True), 0)
+        self.assertFalse(self.root.exists())
+        self.assertEqual(vt.run(queue, 28, False, delete_original=True), 0)
+
+    def test_delete_original_keeps_folders_with_other_entries(self):
+        with_subtitle = self.source("subtitle/movie.mp4")
+        with_two_nfos = self.source("two-nfos/movie.mp4")
+        with_subfolder = self.source("subfolder/movie.mp4")
+        files = [
+            with_subtitle.with_suffix(".nfo"),
+            with_subtitle.with_suffix(".srt"),
+            with_two_nfos.with_suffix(".nfo"),
+            with_two_nfos.with_name("other.nfo"),
+        ]
+        for entry in files:
+            entry.touch()
+        subfolder = with_subfolder.with_suffix(".nfo")
+        subfolder.mkdir()
+        queue = self.queue()
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+        ):
+            self.assertEqual(vt.run(queue, 28, False, delete_original=True), 0)
+        for source in (with_subtitle, with_two_nfos, with_subfolder):
+            self.assertFalse(source.exists())
+        for entry in files:
+            self.assertTrue(entry.is_file())
+        self.assertTrue(subfolder.is_dir())
+
+    def test_source_folder_cleanup_failure_is_reported_and_stats_are_saved(self):
+        source = self.source()
+        queue = self.queue()
+        queue_path = Path(self.temp.name) / "queue.json"
+        original_rmdir = Path.rmdir
+
+        def rmdir(path):
+            if path == source.parent:
+                raise PermissionError("cannot remove folder")
+            return original_rmdir(path)
+
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fake_ffmpeg),
+            patch.object(vt, "probe", return_value=metadata("av1")),
+            patch.object(Path, "rmdir", autospec=True, side_effect=rmdir),
+            self.assertLogs(vt.__name__, "WARNING") as console,
+        ):
+            self.assertEqual(
+                vt.run(queue, 28, False, delete_original=True, queue_path=queue_path), 0
+            )
+        self.assertFalse(source.exists())
+        self.assertTrue(source.parent.is_dir())
+        self.assertEqual(console.records[0].levelname, "WARNING")
+        self.assertIn("cannot remove folder", console.records[0].getMessage())
+        log = next(self.output.rglob("*.log"))
+        self.assertIn("cannot remove folder", log.read_text(encoding="utf-8"))
+        saved = json.loads(queue_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["files"][0]["output_bytes"], 7)
+
     def test_delete_flag_dry_run_keeps_source(self):
         source = self.source()
+        sidecar = source.with_suffix(".nfo")
+        sidecar.touch()
         with patch.object(vt, "encode_one") as encode:
             self.assertEqual(vt.run(self.queue(), 28, True, delete_original=True), 0)
         self.assertTrue(source.exists())
+        self.assertTrue(sidecar.is_file())
         encode.assert_not_called()
 
     def test_delete_flag_keeps_source_when_output_exists(self):
@@ -756,10 +848,35 @@ class WorkflowTests(unittest.TestCase):
         log = self.output / "_logs/nested/movie name.mp4.av1.log"
         log.parent.mkdir(parents=True)
         log.write_text("previous attempt\n", encoding="utf-8")
-        with patch.object(vt.subprocess, "run", side_effect=OSError("encoder failed")):
+
+        def fail_encode(cmd, **kwargs):
+            kwargs["stderr"].write("FFmpeg diagnostic detail\n")
+            raise subprocess.CalledProcessError(7, cmd)
+
+        with (
+            patch.object(vt.subprocess, "run", side_effect=fail_encode),
+            self.assertLogs(vt.__name__, "ERROR") as console,
+        ):
             self.assertEqual(vt.run(queue, 28, False), 1)
-        self.assertIn("previous attempt", log.read_text(encoding="utf-8"))
-        self.assertIn("encoder failed", log.read_text(encoding="utf-8"))
+        lines = log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[0], "previous attempt")
+        self.assertRegex(lines[1], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ INFO\s+Transcoding ")
+        self.assertIn("FFmpeg encode command: ffmpeg ", lines[2])
+        self.assertIn("movie name.mp4", lines[2])
+        self.assertEqual(lines[3], "FFmpeg diagnostic detail")
+        self.assertRegex(lines[4], r" ERROR\s+FFmpeg encode failed \(exit code 7\)$")
+        self.assertEqual(len(console.records), 1)
+        self.assertIn(str(log), console.records[0].getMessage())
+        self.assertNotIn("FFmpeg diagnostic detail", console.records[0].getMessage())
+
+    def test_overlapping_attempt_logs_only_receive_their_own_records(self):
+        first = self.output / "_logs/first.log"
+        second = self.output / "_logs/second.log"
+        with vt.attempt_log(first) as (first_log, _), vt.attempt_log(second) as (second_log, _):
+            first_log.info("first attempt")
+            second_log.warning("second attempt")
+        self.assertNotIn("second attempt", first.read_text(encoding="utf-8"))
+        self.assertNotIn("first attempt", second.read_text(encoding="utf-8"))
 
     def test_existing_logs_moved_even_for_skipped_entries(self):
         self.source()
@@ -1040,6 +1157,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(list(self.output.rglob("*.mkv")))
         self.assertFalse(list(self.output.rglob(".transcode-*")))
         self.assertFalse((self.output / "nested").exists())
+        log = next(self.output.rglob("*.log"))
+        self.assertIn("WARNING Maximum runtime reached", log.read_text(encoding="utf-8"))
 
     def test_stop_current_during_full_decode_keeps_original(self):
         source = self.source()

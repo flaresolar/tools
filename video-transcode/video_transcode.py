@@ -14,10 +14,12 @@
 # Inputs/outputs: folder paths -> editable JSON queue -> MKV videos and _logs/ logs.
 # Side effects: writes outputs, temporary files and logs. Empty destination folders
 # created for an attempt are cleaned up, and old logs are moved under OUTPUT/_logs/.
+# Diagnostics go to stderr and per-file logs. Reports and dry-run commands use stdout.
 # Rescans update matching queues and keep history for unchanged or missing sources.
 # Runs save reduction statistics and no-size-saving/missing statuses in the queue.
-# --delete-original deletes sources after a smaller validated
-# output is saved; default keeps sources. Existing outputs are never replaced.
+# --delete-original permanently deletes sources after a smaller validated output is saved.
+# It also removes a source's folder if empty or containing only one .nfo file.
+# Existing outputs are never replaced.
 # No required environment variables.
 # Limits: NVIDIA only; skips HEVC/AV1, HDR, and files with multiple video streams.
 # GPU speed does not guarantee size savings. See README.md for installation and safety.
@@ -25,6 +27,7 @@
 import argparse
 import errno
 import json
+import logging
 import math
 import os
 import re
@@ -59,6 +62,14 @@ EXTENSIONS = {
 ENCODERS = {"av1": "av1_nvenc", "hevc": "hevc_nvenc"}
 NO_SIZE_SAVING_PREFIX = "No size saving at quality "
 MISSING_SOURCE_REASON = "Source file not found"
+LOGGER = logging.getLogger(__name__)
+ATTEMPT_LOGGER = logging.getLogger(f"{__name__}.attempt")
+ATTEMPT_LOGGER.setLevel(logging.INFO)
+ATTEMPT_LOGGER.propagate = False
+ATTEMPT_FORMAT = logging.Formatter(
+    "%(asctime)s %(levelname)-7s %(message)s", datefmt="%Y-%m-%dT%H:%M:%SZ"
+)
+ATTEMPT_FORMAT.converter = time.gmtime
 
 
 class RuntimeLimitExceeded(Exception):
@@ -188,7 +199,7 @@ def scan(root, output, codec, *, existing=None):
                         continue
                     row = {**previous, **row}
                     row.pop("reason", None)
-                print(f"Inspecting {relative}", file=sys.stderr)
+                LOGGER.info("Inspecting %s", relative)
                 info = probe(source)
                 reason = skip_reason(info)
                 row.update(
@@ -209,6 +220,7 @@ def scan(root, output, codec, *, existing=None):
                     row.update(status="ready", duration=duration(info))
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 row["reason"] = str(error)
+                LOGGER.error("Could not inspect %s: %s", relative, error)
             files[relative] = row
     for relative in unseen:
         files[relative] = {**files[relative], "status": "missing", "reason": MISSING_SOURCE_REASON}
@@ -235,6 +247,9 @@ def command(source, dest, codec, quality):
     return [
         "ffmpeg",
         "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-nostats",
         "-nostdin",
         "-n",
         "-i",
@@ -263,6 +278,43 @@ def command(source, dest, codec, quality):
     ]
 
 
+def format_command(cmd):
+    return subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd)
+
+
+@contextmanager
+def attempt_log(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handler = logging.FileHandler(path, encoding="utf-8", errors="backslashreplace")
+    handler.setFormatter(ATTEMPT_FORMAT)
+    attempt = object()
+    handler.addFilter(lambda record: getattr(record, "attempt", None) is attempt)
+    logger = logging.LoggerAdapter(ATTEMPT_LOGGER, {"attempt": attempt})
+    ATTEMPT_LOGGER.addHandler(handler)
+    try:
+        yield logger, handler.stream
+    except KeyboardInterrupt:
+        logger.warning("Interrupted by user")
+        raise
+    except RuntimeLimitExceeded as error:
+        logger.warning("%s", error)
+        raise
+    except Exception as error:
+        logger.error("%s", error)
+        raise
+    finally:
+        ATTEMPT_LOGGER.removeHandler(handler)
+        handler.close()
+
+
+def run_ffmpeg(stage, cmd, log, stream, deadline):
+    log.info("FFmpeg %s command: %s", stage, format_command(cmd))
+    try:
+        run_subprocess(cmd, stdout=stream, stderr=stream, check=True, deadline=deadline)
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"FFmpeg {stage} failed (exit code {error.returncode})") from error
+
+
 def publish(temp, dest):
     try:
         os.link(temp, dest)  # Atomic publication without overwriting on NTFS/ext4.
@@ -289,6 +341,35 @@ def check_unchanged(source, before):
         raise ValueError("Source changed during encoding/validation; scan again")
 
 
+def cleanup_source_folder(folder, log):
+    try:
+        entries = list(folder.iterdir())
+        if entries:
+            if len(entries) != 1:
+                return
+            sidecar = entries[0]
+            if sidecar.suffix.lower() != ".nfo" or not S_ISREG(sidecar.lstat().st_mode):
+                return
+            try:
+                sidecar.unlink()
+            except FileNotFoundError:
+                pass
+            else:
+                log.info("Deleted NFO sidecar: %s", sidecar)
+        folder.rmdir()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+            message = f"Could not remove source folder {folder}: {error}"
+            log.warning(message)
+            LOGGER.warning(message)
+        return
+
+    log.info("Deleted source folder: %s", folder)
+    LOGGER.info("Deleted source folder: %s", folder)
+
+
 def log_path_for(queue, dest):
     output = Path(queue["output"]).resolve()
     log = (output / "_logs" / dest.relative_to(output)).with_suffix(".log").resolve()
@@ -307,7 +388,7 @@ def relocate_logs(queue, deadline=None):
             log.parent.mkdir(parents=True, exist_ok=True)
             publish(old, log)
             old.unlink()
-            print(f"Moved log: {old} -> {log}")
+            LOGGER.info("Moved log: %s -> %s", old, log)
 
 
 @contextmanager
@@ -337,7 +418,7 @@ def output_directory(path):
                 continue
             except OSError as error:
                 if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
-                    print(f"Could not remove output folder {directory}: {error}", file=sys.stderr)
+                    LOGGER.warning("Could not remove output folder %s: %s", directory, error)
                 break
 
 
@@ -352,73 +433,76 @@ def encode_one(
     deadline=None,
 ):
     before = source.stat()
-    log = (
+    path = (
         log_path if log_path is not None else dest.parent / "_logs" / dest.with_suffix(".log").name
     )
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("a", encoding="utf-8") as handle, output_directory(dest.parent):
-        with tempfile.TemporaryDirectory(prefix=".transcode-", dir=dest.parent) as folder:
+    with attempt_log(path) as (log, stream):
+        log.info("Transcoding %s -> %s", source, dest)
+        with (
+            output_directory(dest.parent),
+            tempfile.TemporaryDirectory(prefix=".transcode-", dir=dest.parent) as folder,
+        ):
             temp = Path(folder) / "video.mkv"
-            cmd = command(source, temp, codec, quality)
-            handle.write(json.dumps(cmd, ensure_ascii=False) + "\n")
-            handle.flush()
-            try:
-                run_subprocess(cmd, stdout=handle, stderr=handle, check=True, deadline=deadline)
-                info = probe(temp, deadline=deadline)
-                videos = [s for s in info["streams"] if s.get("codec_type") == "video"]
-                if len(videos) != 1 or videos[0].get("codec_name") != codec:
-                    raise ValueError("Output codec validation failed")
-                if abs(duration(info) - expected_duration) > max(2, expected_duration * 0.01):
-                    raise ValueError("Output duration differs from source")
+            run_ffmpeg("encode", command(source, temp, codec, quality), log, stream, deadline)
+            info = probe(temp, deadline=deadline)
+            videos = [s for s in info["streams"] if s.get("codec_type") == "video"]
+            if len(videos) != 1 or videos[0].get("codec_name") != codec:
+                raise ValueError("Output codec validation failed")
+            if abs(duration(info) - expected_duration) > max(2, expected_duration * 0.01):
+                raise ValueError("Output duration differs from source")
+            check_unchanged(source, before)
+            output_bytes = temp.stat().st_size
+            if output_bytes >= source.stat().st_size:
+                log.info("No size saving. Discarded encoded output (%s)", format_size(output_bytes))
+                LOGGER.info("No size saving: %s", source)
+                return "no_size_saving"
+            if delete_original:
+                # Full video/audio decoding is required before discarding the source.
+                run_ffmpeg(
+                    "validation decode",
+                    [
+                        "ffmpeg",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-nostats",
+                        "-xerror",
+                        "-nostdin",
+                        "-i",
+                        str(temp),
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "0:a?",
+                        "-f",
+                        "null",
+                        "-",
+                    ],
+                    log,
+                    stream,
+                    deadline,
+                )
+            remaining_time(deadline)
+            publish(temp, dest)
+            log.info(
+                "Published output (%s -> %s)",
+                format_size(before.st_size),
+                format_size(output_bytes),
+            )
+            if delete_original:
+                with dest.open("r+b") as saved:
+                    os.fsync(saved.fileno())
                 check_unchanged(source, before)
-                output_bytes = temp.stat().st_size
-                if output_bytes >= source.stat().st_size:
-                    handle.write("No size saving; discarded encoded output.\n")
-                    print(f"No size saving: {source}")
-                    return "no_size_saving"
-                if delete_original:
-                    # Full video/audio decoding is required before discarding the source.
-                    run_subprocess(
-                        [
-                            "ffmpeg",
-                            "-hide_banner",
-                            "-loglevel",
-                            "error",
-                            "-xerror",
-                            "-nostdin",
-                            "-i",
-                            str(temp),
-                            "-map",
-                            "0:v:0",
-                            "-map",
-                            "0:a?",
-                            "-f",
-                            "null",
-                            "-",
-                        ],
-                        stdout=handle,
-                        stderr=handle,
-                        check=True,
-                        deadline=deadline,
-                    )
-                remaining_time(deadline)
-                publish(temp, dest)
-                if delete_original:
-                    with dest.open("r+b") as saved:
-                        os.fsync(saved.fileno())
-                    check_unchanged(source, before)
-                    source.unlink()
-                    handle.write(f"Deleted original: {source}\n")
-                    print(f"Deleted original: {source}", flush=True)
-                reduction_bytes = before.st_size - output_bytes
-                return {
-                    "output_bytes": output_bytes,
-                    "reduction_gb": round(reduction_bytes / 1_000_000_000, 9),
-                    "reduction_percent": round(reduction_bytes / before.st_size * 100, 2),
-                }
-            except BaseException as error:
-                handle.write(f"Failed: {error}\n")
-                raise
+                source.unlink()
+                log.info("Deleted original: %s", source)
+                LOGGER.info("Deleted original: %s", source)
+                cleanup_source_folder(source.parent, log)
+            reduction_bytes = before.st_size - output_bytes
+            return {
+                "output_bytes": output_bytes,
+                "reduction_gb": round(reduction_bytes / 1_000_000_000, 9),
+                "reduction_percent": round(reduction_bytes / before.st_size * 100, 2),
+            }
 
 
 def queue_file_state(path):
@@ -531,7 +615,7 @@ def mark_missing_sources(queue, dry_run, queue_path, deadline=None):
                 source.stat()
             except FileNotFoundError:
                 missing.add(row["source"])
-                print(f"Missing, skipped: {source}", flush=True)
+                LOGGER.info("Missing, skipped: %s", row["source"])
                 if not dry_run and row["status"] != "missing":
                     row.update(status="missing", reason=MISSING_SOURCE_REASON)
                     changed = True
@@ -566,9 +650,9 @@ def run(
             stop_current,
         )
     except RuntimeLimitExceeded:
-        print(
+        LOGGER.log(
+            logging.WARNING if stop_current else logging.INFO,
             "Maximum runtime reached; stopped. Completed outputs kept; unfinished source retained.",
-            flush=True,
         )
         return 124 if stop_current else 0
     finally:
@@ -602,16 +686,13 @@ def process_queue(
     try:
         missing = mark_missing_sources(queue, dry_run, queue_path, deadline=deadline)
     except (OSError, ValueError) as error:
-        print(f"FAILED to check/save missing sources: {error}; stopping batch.", file=sys.stderr)
+        LOGGER.error("Could not check or save missing sources. Stopping batch: %s", error)
         return 1
     if not dry_run:
         try:
             relocate_logs(queue, deadline=deadline)
         except (OSError, ValueError) as error:
-            print(
-                f"FAILED to move old logs: {error}; stopping batch. Existing logs kept.",
-                file=sys.stderr,
-            )
+            LOGGER.error("Could not move old logs. Stopping batch: %s", error)
             return 1
     failures = 0
     attempted = 0
@@ -619,30 +700,33 @@ def process_queue(
         if deadline is not None and time.monotonic() >= deadline:
             if stop_current:
                 raise RuntimeLimitExceeded("Maximum runtime reached")
-            print("Maximum runtime reached; no further files will be started.", flush=True)
+            LOGGER.info("Maximum runtime reached. No further files will be started.")
             break
         if limit is not None and attempted >= limit:
             break
         if row["source"] in missing or not is_encode_candidate(row, quality):
             continue
+        log_path = None
         try:
             source, dest = paths(queue, row, check_source=False)
             if dest.exists():
-                print(f"Exists, skipped: {dest}")
+                LOGGER.info("Output exists, skipped: %s", row["source"])
                 continue
             source, dest = paths(queue, row)
             # Path checks on network drives can consume the remaining time budget.
             if not stop_current and deadline is not None and time.monotonic() >= deadline:
-                print("Maximum runtime reached; no further files will be started.", flush=True)
+                LOGGER.info("Maximum runtime reached. No further files will be started.")
                 break
             attempted += 1
-            print(f"{source} -> {dest}", flush=True)
             if dry_run:
                 cmd = command(source, dest, queue["codec"], quality)
-                print(subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd))
+                print(f"{source} -> {dest}")
+                print(format_command(cmd))
                 if delete_original:
                     print(f"Would delete original after successful validation: {source}")
             else:
+                log_path = log_path_for(queue, dest)
+                LOGGER.info("Transcoding %s", row["source"])
                 result = encode_one(
                     source,
                     dest,
@@ -650,7 +734,7 @@ def process_queue(
                     quality,
                     row["duration"],
                     delete_original=delete_original,
-                    log_path=log_path_for(queue, dest),
+                    log_path=log_path,
                     deadline=deadline if stop_current else None,
                 )
                 if result == "no_size_saving":
@@ -667,17 +751,14 @@ def process_queue(
                     try:
                         save_queue(queue_path, queue)
                     except OSError as error:
-                        print(
-                            f"FAILED to save queue {queue_path}: {error}; stopping batch.",
-                            file=sys.stderr,
+                        LOGGER.error(
+                            "Could not save queue %s. Stopping batch: %s", queue_path, error
                         )
                         return 1
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             failures += 1
-            print(
-                f"FAILED {row['source']}: {error}. See the output folder's _logs subfolder if created.",
-                file=sys.stderr,
-            )
+            log_detail = f" (log: {log_path})" if log_path is not None else ""
+            LOGGER.error("%s: %s%s", row["source"], error, log_detail)
     return int(failures > 0)
 
 
@@ -729,7 +810,10 @@ def main():
     run_parser.add_argument(
         "--delete-original",
         action="store_true",
-        help="permanently delete source after a smaller output is validated and saved",
+        help=(
+            "permanently delete source after a smaller output is validated and saved, "
+            "then remove its folder if empty or containing only one .nfo file"
+        ),
     )
     run_parser.add_argument(
         "--quality",
@@ -821,15 +905,13 @@ def main():
             stop_current=args.stop_current,
         )
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-        print(f"Error: {error}", file=sys.stderr)
+        LOGGER.error("%s", error)
         return 1
     except KeyboardInterrupt:
-        print(
-            "Interrupted; unfinished temporary output removed. Completed outputs kept.",
-            file=sys.stderr,
-        )
+        LOGGER.warning("Interrupted. Unfinished temporary output removed. Completed outputs kept.")
         return 130
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(levelname)-7s %(message)s")
     sys.exit(main())
